@@ -32,6 +32,13 @@ fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1
 [ipsw.sha256]
 "applelogo@2732~ipad.im4p" = "de55e7b7a4eff459118f8a4ec9af79b017cfdbfec4c5b079346e414c68ff1fba"
 
+# M2 Step 3: idle LUN0 userdata partition (first..last from the live GPT dump)
+# holds the SHNGROOT payload (OS + Cryptex1,SystemOS windows) for the iPadOS root.
+[userdata]
+first_lba = 6448808
+last_lba = 10643111
+lba_bytes = 4096
+
 [components]
 include = [
   "ArmCpu",
@@ -66,6 +73,7 @@ archives = [
   "component:RamBlock",
   "build-ufs-storage-bindings.py --kernelcache ../../../../ipsw/21H461/kernelcache.decompressed --component RamBlock",
   "build-verified-root-probe.py --component os --include-systemos",
+  "build-source-root-binding.py",
   "build-sheng-platform-power.py",
   "component:GopFramebuffer",
   "component:AppleKeyStoreState",
