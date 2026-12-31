@@ -130,6 +130,9 @@ jobs:
           SEED="$PWD/out/mojito-data.dbr"
           MOUNT=/tmp/mojito-os-mount
           git submodule update --init --depth 1 drivers/DarwinBoot
+          # Override the pinned checkout's older seed-data-grow.py: it races APFS publication
+          # and reads hdiutil's text output; the device copy waits for the container and uses -plist.
+          cp ../device/scripts/seed-data-grow.py scripts/seed-data-grow.py
           rm -rf "$MOUNT"
           mkdir -p "$MOUNT"
           hdiutil attach -readonly -nobrowse -noautofsck -mountpoint "$MOUNT" \
