@@ -155,7 +155,11 @@ jobs:
         if: always()
         run: |
           mkdir -p artifacts
-          find UniXNU/out/mojito -type f \( -name '*.img' -o -name 'kernel.macho*' -o -name 'hardware.dtb' -o -name 'package.manifest.json' \) -exec cp -v {} artifacts/ \; || true
+          find UniXNU/out/mojito -type f \( -name '*.img' -o -name 'kernel.macho*' -o -name 'kernel.json' -o -name 'payload.json' -o -name 'hardware.dtb' -o -name '*.efi' -o -name 'package.manifest.json' \) -exec cp -v {} artifacts/ \; || true
+          if [ -f artifacts/payload.img ]; then
+            MTOOLS_SKIP_CHECK=1 mcopy -i artifacts/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.adt artifacts/kernel.macho.adt || true
+            MTOOLS_SKIP_CHECK=1 mcopy -i artifacts/payload.img ::/EFI/UniXNU/unixnu.toml artifacts/unixnu.toml || true
+          fi
           tar czf artifacts/logs.tar.gz UniXNU/out/mojito/*/*/logs 2>/dev/null || true
           cat /tmp/s*.log > artifacts/build.log 2>/dev/null || true
           ls -lh artifacts/
