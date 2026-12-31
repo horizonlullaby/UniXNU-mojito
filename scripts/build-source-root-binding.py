@@ -3,9 +3,6 @@
 
 - SourceRootBinding.cpp: owner root/SystemOS authorization hooks (UniXNU-sheng, same ShengUfs).
 - PaganiOverlayStubs.cpp: link targets for optional Pagani overlay weak imports.
-- BootWatchdogPolicy.c: writes launchd's disabled.plist for com.apple.watchdogd when
-  disable-watchdogd=1 is on the command line (called from load_init_program after the
-  Data mount, injected by prepare-xnu-root-auth.py).
 """
 import hashlib
 import json
@@ -68,7 +65,6 @@ def compile_command(record, source, obj):
 jobs = [
     ('SourceRootBinding.cpp', cpp_record),
     ('PaganiOverlayStubs.cpp', cpp_record),
-    ('BootWatchdogPolicy.c', c_record),
 ]
 objects = []
 report_sources = []
@@ -96,4 +92,4 @@ subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects]],
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'link_variable': 'XNU_EXTRA_LD_ARCHIVES',
 }, indent=2) + '\n')
-print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o + BootWatchdogPolicy.o ->', archive)
+print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o ->', archive)

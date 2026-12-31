@@ -126,21 +126,14 @@ jobs:
       - name: Create Data seed and bind its UUID
         working-directory: UniXNU
         run: |
-          IPSW="$PWD/out/ipsw/21H461"
           SEED="$PWD/out/mojito-data.dbr"
-          MOUNT=/tmp/mojito-os-mount
           git submodule update --init --depth 1 drivers/DarwinBoot
-          # Override the pinned checkout's older seed-data-grow.py: it races APFS publication
-          # and reads hdiutil's text output; the device copy waits for the container and uses -plist.
-          cp ../device/scripts/seed-data-grow.py scripts/seed-data-grow.py
-          rm -rf "$MOUNT"
-          mkdir -p "$MOUNT"
-          hdiutil attach -readonly -nobrowse -noautofsck -mountpoint "$MOUNT" \
-            "$IPSW/044-76040-038.dmg" > /tmp/s4e.log 2>&1 || { cat /tmp/s4e.log; exit 1; }
-          mkdir -p build
-          python3 scripts/make-data-seed.py "$MOUNT" "$SEED" --gib 3 --build 21H461 --skip-setup \
-            > /tmp/s4f.log 2>&1 || { hdiutil detach "$MOUNT" || true; tail -80 /tmp/s4f.log; exit 1; }
-          hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+          # 1 GiB Data seed (NativeRamBlock writes a <=2 GiB disk in RAM pages), built
+          # as root so the OS volume's ownership and a root:root launchd disabled.plist
+          # (com.apple.watchdogd) are written on the seed before launchd starts.
+          sudo -n "$(command -v python3)" ../device/scripts/prepare-data-seed-mojito.py \
+            --unixnu "$PWD" --gib 1 --output "$SEED" --skip-setup \
+            > /tmp/s4f.log 2>&1 || { tail -120 /tmp/s4f.log; exit 1; }
           python3 - "$PWD" "$SEED" "$PWD/../device/configs/mojito_defconfig" <<'PY'
           import importlib.util, re, sys, uuid
           from pathlib import Path
@@ -168,8 +161,8 @@ jobs:
           cfg.write_text(text)
           print('Data seed UUID', identity, 'logical bytes', logical, 'packed bytes', seed.stat().st_size)
           PY
-          ls -lh "$SEED"
-          tail -10 /tmp/s4f.log
+          ls -lh "$SEED" "$SEED.json"
+          tail -20 /tmp/s4f.log
 
       - name: Bootstrap kernel (PMGR candidate)
         working-directory: UniXNU
