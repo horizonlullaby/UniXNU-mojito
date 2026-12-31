@@ -123,6 +123,50 @@ jobs:
             --inputs "$IPSW" --openssl-prefix "$(brew --prefix openssl@3)" \
             > /tmp/s4b.log 2>&1 || { tail -50 /tmp/s4b.log; exit 1; }
 
+      - name: Create Data seed and bind its UUID
+        working-directory: UniXNU
+        run: |
+          IPSW="$PWD/out/ipsw/21H461"
+          SEED="$PWD/out/mojito-data.dbr"
+          MOUNT=/tmp/mojito-os-mount
+          git submodule update --init --depth 1 drivers/DarwinBoot
+          rm -rf "$MOUNT"
+          mkdir -p "$MOUNT"
+          hdiutil attach -readonly -nobrowse -noautofsck -mountpoint "$MOUNT" \
+            "$IPSW/044-76040-038.dmg" > /tmp/s4e.log 2>&1 || { cat /tmp/s4e.log; exit 1; }
+          python3 scripts/make-data-seed.py "$MOUNT" "$SEED" --gib 3 --build 21H461 --skip-setup \
+            > /tmp/s4f.log 2>&1 || { hdiutil detach "$MOUNT" || true; tail -80 /tmp/s4f.log; exit 1; }
+          hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+          python3 - "$PWD" "$SEED" "$PWD/../device/configs/mojito_defconfig" <<'PY'
+          import importlib.util, re, sys, uuid
+          from pathlib import Path
+          root, seed, cfg = (Path(p) for p in sys.argv[1:4])
+          spec = importlib.util.spec_from_file_location(
+              'packed_ramdisk', root / 'drivers/DarwinBoot/Test/packed_ramdisk.py')
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          logical, extents = mod.regions(seed.read_bytes())
+          identities = set()
+          for _, data in extents:
+              for at in range(0, len(data), 4096):
+                  block = data[at:at + 4096]
+                  if block[32:36] == b'APSB':
+                      identities.add(str(uuid.UUID(bytes=bytes(block[240:256]))).upper())
+          if len(identities) != 1:
+              raise SystemExit(f'Data seed volume UUIDs: {identities}')
+          identity = identities.pop()
+          text = cfg.read_text()
+          text, count = re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+                                f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{identity}"',
+                                text, flags=re.M)
+          if count != 1:
+              raise SystemExit('defconfig CONFIG_XNU_OWNER_DATA_VOLUME_UUID lines: ' + str(count))
+          cfg.write_text(text)
+          print('Data seed UUID', identity, 'logical bytes', logical, 'packed bytes', seed.stat().st_size)
+          PY
+          ls -lh "$SEED"
+          tail -10 /tmp/s4f.log
+
       - name: Bootstrap kernel (PMGR candidate)
         working-directory: UniXNU
         run: |
@@ -155,7 +199,9 @@ jobs:
         working-directory: UniXNU
         run: |
           ./unixnu build package -D ../device > /tmp/s6.log 2>&1 || { tail -50 /tmp/s6.log; exit 1; }
-          ./unixnu build payload -D ../device --trust-cache "$PWD/out/mojito-trust.bin" > /tmp/s8.log 2>&1 || { tail -50 /tmp/s8.log; exit 1; }
+          ./unixnu build payload -D ../device \
+            --trust-cache "$PWD/out/mojito-trust.bin" \
+            --data-ramdisk "$PWD/out/mojito-data.dbr" > /tmp/s8.log 2>&1 || { tail -50 /tmp/s8.log; exit 1; }
           tail -20 /tmp/s8.log
 
       - name: Collect artifacts
