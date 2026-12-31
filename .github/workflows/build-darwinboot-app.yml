@@ -1,0 +1,86 @@
+name: Build Y900 13 DarwinBootApp.efi (Dual-Boot Loader)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS runner image"
+        type: choice
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
+
+permissions:
+  contents: read
+
+jobs:
+  build-loader:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout UniXNU-mojito
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU (with DarwinBoot submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 95ad78129203442c3c14c02336303adbddf8d0a3
+          path: UniXNU
+          fetch-depth: 1
+
+      - name: Init DarwinBoot submodule
+        working-directory: UniXNU
+        run: git submodule update --init --depth 1 drivers/DarwinBoot
+
+      - name: Checkout Mu_Basecore (pinned edk2)
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/mu_basecore
+          ref: cfb93724a06ff86ff5ba971413368a7809ee42a5
+          path: UniXNU/refer/edk2
+          fetch-depth: 1
+
+      - name: Init required edk2 submodules
+        working-directory: UniXNU/refer/edk2
+        run: |
+          git submodule update --init --depth 1 \
+            MdePkg/Library/BaseFdtLib/libfdt \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            BaseTools/Source/C/BrotliCompress/brotli
+
+      - name: Install LLVM/LLD
+        run: |
+          brew install llvm lld
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+
+      - name: Patch DarwinBoot into standalone UEFI application
+        run: |
+          python3 device/scripts/prepare-darwinboot-app.py UniXNU/drivers/DarwinBoot
+
+      - name: Build EDK2 BaseTools & DarwinBootApp.efi
+        working-directory: UniXNU
+        run: |
+          make -C refer/edk2/BaseTools/Source/C -j1 >/dev/null
+          mkdir -p package/Build/Conf
+          for f in target tools_def build_rule; do
+            cp "refer/edk2/BaseTools/Conf/$f.template" "package/Build/Conf/$f.txt"
+          done
+          mkdir -p .cache/toolchain
+          for t in clang llvm-ar llvm-lib lld-link; do
+            ln -sf "/opt/homebrew/opt/llvm/bin/$t" ".cache/toolchain/$t" || true
+          done
+          ln -sf "/opt/homebrew/opt/lld/bin/lld-link" ".cache/toolchain/lld-link"
+          TARGET=DEBUG JOBS=4 CLANG_BIN="$PWD/.cache/toolchain/" bash scripts/build-darwinboot.sh
+          mkdir -p ../artifacts
+          cp -v build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi ../artifacts/DarwinBootApp.efi
+          ls -lh ../artifacts/
+
+      - name: Upload DarwinBootApp.efi
+        uses: actions/upload-artifact@v4
+        with:
+          name: mojito-darwinboot-app
+          retention-days: 7
+          path: artifacts/DarwinBootApp.efi
