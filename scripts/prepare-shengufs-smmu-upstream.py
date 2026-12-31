@@ -1,35 +1,32 @@
 #!/usr/bin/env python3
-"""Adopt the upstream SM8750 SMMU planner, then adapt it to this board's handoff.
+"""Adapt the pinned ShengUfs SMMU planner to the Y900 13 (TB522FU) handoff, in place.
 
-Upstream ships two flavours of the same file. The ShengUfs driver's own copy is
-the SM8550 one: 0xd0000 window, no SM8750 branch. The SM8750 support lives in
-the SoC kit (kits/Sm8750Platform/SmmuTakeover.h) behind NATIVE_UFS_SM8750 and
-buys two things this board needs:
+Background (Y900 macOS v0.5.7 BOOT.BIN, com.unixnu.driver.NativeUfs, __text at
+0xfffffff00b83c000-series kext entry fileoff 0xb1acb0): the macOS driver takes
+the apps-SMMU lock, requires SCTLR.M=0 on the UFS bank (planner rejects any
+active bank), then builds a 0x2000-byte identity page table, sets
+TCR=0x0080351c, MAIR=0x000444ff, SCTLR=0x67, TLBIALLNSNH+sTLBGSYNC, and logs
+"NativeUfs: stage-1 active". It never rewrites SMR/S2CR when stream 0x60's
+exclusive entry already points at bank 82.
 
-  * kUfsSmmuMapBytes = 0x100000, matching sm8750.dtsi
-    (reg = <0 0x15000000 0 0x100000>); Piano's own device tree was trimmed to
-    0x1000, which is why the old 0xd0000 budget rejected 83 banks at 128 pages.
-  * the SM8750 usable-stream rule and p.reuse = ourBank.
+The UniXNU iPadOS UEFI hands off with bank 82 already translating
+(SMR[0]=0x80000060, S2CR[0]=0x52, CBAR[82]=0x10000, CBA2R[82]=1, SCTLR[82]=0x67).
+The pinned ShengUfs SmmuTakeover.h is the newer SM8750 variant: it has
+planUfsSmmu(..., startFromTop) / planUfsSmmuBank(..., movable) and a `move`
+plan, but it only resets a leftover bank when `movable` is non-zero (the root
+bring-up passes startFromTop=1; adoptAndRead / probe=4 does not). Its geometry
+check and NativeUfs.cpp maps are still sized for 0xd0000, which cannot hold
+Y900's 128 global pages + 83 context banks (0xd3000).
 
-Two differences remain, and both come from the device rather than the code:
-
-  * piano's Android leaves SID 0x60 on bank 1 with S2CR 0x00000001, while the
-    PKX110 firmware upstream tuned for leaves S2CR 0, so accept any exclusive
-    (mask 0) entry instead of only the zero one.
-  * a takeover rewrites an entry that is still valid, so SMR must go invalid
-    before S2CR changes (arm_smmu_write_sme order).
-
-Also widens the two mapPhys calls and the survey guard in NativeUfs.cpp, and
-keeps the IDR reads in the refusal panic.
-
-Y900/UniXNU M2: the vendored SM8750 planner is also patched (in the header
-itself, see vendor/SmmuTakeover-sm8750.h) to take over our own stream's active
-stage-1 bank (SCTLR=0x67 after the UEFI handoff) and clear SCTLR.M in place,
-leaving SMR/S2CR and the UEFI tables untouched. The Y900 macOS v0.5.7
-NativeUfs disassembly (BOOT.BIN fileset entry com.unixnu.driver.NativeUfs) is
-the reference: it takes the apps-SMMU lock, requires SCTLR.M=0 on entry and
-then builds a 0x2000-byte identity page table, sets TCR=0x0080351c,
-MAIR=0x000444ff, SCTLR=0x67, and TLBIALLNSNH+sTLBGSYNC.
+What this script does, WITHOUT replacing the pinned header (the old
+vendor/SmmuTakeover-sm8750.h had an incompatible planUfsSmmu signature and is
+no longer installed):
+  * SmmuTakeover.h: widen the geometry budget to 0x200000; treat our own
+    exclusive active-stage-1 bank as a "movable leftover" so configureUfsSmmu()
+    writes SCTLR=0, CBA2R=1, CBAR=0x10000 and re-points S2CR to the same bank,
+    leaving SMR untouched (p.move). This works for startFromTop=0 as well.
+  * NativeUfs.cpp: widen every 0x15000000 mapPhys window and the two geometry
+    guards from 0xd0000 to 0x200000.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent
 """
@@ -38,37 +35,56 @@ import argparse
 import pathlib
 import sys
 
-VENDOR = pathlib.Path(__file__).resolve().parent / "vendor" / "SmmuTakeover-sm8750.h"
-DEFINE = "#ifndef NATIVE_UFS_SM8750\n#define NATIVE_UFS_SM8750 1\n#endif\n"
+GEOM_OLD = "(p.pages + banks) * 4096 > 0xd0000)"
+GEOM_NEW = "(p.pages + banks) * 4096 > 0x200000)"
 
-USABLE_OLD = """      usable = usable || (stream == 0x60 && s2cr == 0);
-#endif
-"""
-USABLE_NEW = """      usable = usable || (stream == 0x60 && s2cr == 0);
-#endif
-      // piano: the previous OS left SID 0x60 on bank 1 (S2CR 0x00000001), not
-      // on bank 0 as PKX110 does. An entry with a zero mask belongs to this
-      // stream alone, so taking it over is safe.
-      usable = usable || (mask == 0);
+LEFT_OLD = """  const bool leftover = p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 || (read(0x1800 + 4 * p.bank) & ~1U));
+  if (leftover && movable) {
+    // Stage 1 of an earlier run on a bank that only our stream uses (checked above): reset it.
+    p.reuse = false; p.move = true;
+  } else if ((sctlr & 1) || leftover) {
+    p.error = "reserved context bank not bypass"; return p;
+  }
 """
 
-WRITE_OLD = """  if (!p.reuse) {
-    write(0xc00 + 4 * p.slot, p.bank);"""
-WRITE_NEW = """  if (!p.reuse) {
-    // A takeover rewrites a still-valid entry; ARM's order is SMR off, S2CR,
-    // SMR on.
-    write(0x800 + 4 * p.slot, 0);
-    write(0xc00 + 4 * p.slot, p.bank);"""
+LEFT_NEW = """  const bool cbarOk = read(0x1000 + 4 * p.bank) == 0x10000;
+  const bool cba2rOk = (read(0x1800 + 4 * p.bank) & ~1U) == 0;
+  const bool leftover = p.reuse && (sctlr || !cbarOk || !cba2rOk);
+  // Y900 UEFI handoff: our own exclusive bank arrives already translating (SCTLR=0x67,
+  // CBAR=0x10000, CBA2R=1). Treat it like a movable leftover: configureUfsSmmu() writes
+  // SCTLR=0, CBA2R=1, CBAR=0x10000 and re-points S2CR; SMR stays in place because p.move.
+  // This must also work for adoptAndRead (probe=4), which does not pass startFromTop.
+  const bool activeOwn = p.reuse && (sctlr & 1) && cbarOk && cba2rOk;
+  if (leftover && (movable || activeOwn)) {
+    // Stage 1 of an earlier run on a bank that only our stream uses (checked above): reset it.
+    p.reuse = false; p.move = true;
+  } else if ((sctlr & 1) || leftover) {
+    p.error = "reserved context bank not bypass"; return p;
+  }
+"""
 
-MAP_OLD = "mapPhys (0x15000000ULL, 0xd0000"
-MAP_NEW = "mapPhys (0x15000000ULL, 0x200000"
-SURVEY_OLD = "(globalPages + numCb) * 0x1000 > 0xd0000"
-SURVEY_NEW = "(globalPages + numCb) * 0x1000 > 0x200000"
+CPP_PATCHES = [
+    ("mapPhys (0x15000000ULL, 0xd0000", "mapPhys (0x15000000ULL, 0x200000"),
+    ("(globalPages + numCb) * 0x1000 > 0xd0000", "(globalPages + numCb) * 0x1000 > 0x200000"),
+    ("(pages + banks) * 4096 <= 0xd0000", "(pages + banks) * 4096 <= 0x200000"),
+]
 
-PANIC_OLD = """    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);"""
-PANIC_NEW = """    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x idr0=%x idr1=%x idr2=%x scr0=%x",
-           plan.error, plan.slot, plan.smr, plan.s2cr,
-           read32 (smmu, 0x20), read32 (smmu, 0x24), read32 (smmu, 0x28), read32 (smmu, 0x00));"""
+
+def patch_header(text: str) -> str:
+    if "const bool activeOwn = p.reuse" in text:
+        return text  # already patched (rerun on the same tree)
+    if GEOM_OLD not in text or LEFT_OLD not in text:
+        raise SystemExit("pinned SmmuTakeover.h drifted: expected geometry / leftover anchors not found")
+    return text.replace(GEOM_OLD, GEOM_NEW, 1).replace(LEFT_OLD, LEFT_NEW, 1)
+
+
+def patch_cpp(text: str) -> str:
+    for old, new in CPP_PATCHES:
+        if old in text:
+            text = text.replace(old, new)
+    if "mapPhys (0x15000000ULL, 0xd0000" in text or "* 4096 > 0xd0000" in text:
+        raise SystemExit("NativeUfs.cpp still contains a 0xd0000 SMMU window after patching")
+    return text
 
 
 def main() -> int:
@@ -77,48 +93,36 @@ def main() -> int:
     args = parser.parse_args()
     root = pathlib.Path(args.root)
 
-    vendor = VENDOR.read_text()
-    # The Y900 M2 active-stage-1 handling lives in the vendored header. Fail
-    # loudly if a future edit drops it instead of silently building the old
-    # "reserved context bank not bypass" rejection for SCTLR=0x67.
-    for marker in ("A bank that belongs to this stream alone is safe to take over in place",
-                   "Drop translation in place; SMR/S2CR stay untouched"):
-        if marker not in vendor:
-            print(f"  !! vendored SmmuTakeover-sm8750.h is missing the Y900 active-bank block: {marker}", file=sys.stderr)
-            return 1
     headers = 0
     for path in root.rglob("SmmuTakeover.h"):
         if "ShengUfs" not in str(path):
             continue
-        text = DEFINE + vendor
-        if USABLE_OLD not in text or WRITE_OLD not in text:
-            print(f"  !! {path}: vendored file drifted from the expected shape", file=sys.stderr)
-            return 1
-        text = text.replace(USABLE_OLD, USABLE_NEW, 1).replace(WRITE_OLD, WRITE_NEW, 1)
-        path.write_text(text)
+        original = path.read_text()
+        text = patch_header(original)
+        if text != original:
+            path.write_text(text)
+            print(f"  {path}: pinned SM8750 planner widened (0x200000) + active-bank move handling")
+        else:
+            print(f"  {path}: already patched")
         headers += 1
-        print(f"  {path}: upstream SM8750 planner installed")
 
     sources = 0
     for path in root.rglob("NativeUfs.cpp"):
         if "ShengUfs" not in str(path):
             continue
-        text = path.read_text()
-        before = text
-        text = text.replace(MAP_OLD, MAP_NEW)
-        text = text.replace(SURVEY_OLD, SURVEY_NEW)
-        text = text.replace(PANIC_OLD, PANIC_NEW, 1)
-        if text == before:
-            print(f"  ?? {path}: nothing to change (already patched?)")
-        else:
+        original = path.read_text()
+        text = patch_cpp(original)
+        if text != original:
             path.write_text(text)
+            print(f"  {path}: SMMU map window 0x200000, geometry guards widened")
+        else:
+            print(f"  {path}: already patched (or no anchors; still verified no 0xd0000 left)")
         sources += 1
-        print(f"  {path}: map window 0x200000, panic carries idr")
 
     if headers == 0 or sources == 0:
         print("  !! ShengUfs headers or sources not found", file=sys.stderr)
         return 1
-    print(f"smmu upstream: {headers} header(s), {sources} source(s)")
+    print(f"smmu upstream (in-place): {headers} header(s), {sources} source(s)")
     return 0
 
 
