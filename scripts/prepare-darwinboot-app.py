@@ -197,7 +197,7 @@ def main() -> None:
     )
     if not entry_pat.search(c):
         raise SystemExit("prepare-darwinboot-app: DarwinBootEntry not found")
-    c = entry_pat.sub(new_entry, c, count=1)
+    c = entry_pat.sub(lambda _: new_entry, c, count=1)
     # Remove unused Unload warning if compiler treats warnings as errors
     c = c.replace("STATIC\nEFI_STATUS\nEFIAPI\nUnload (EFI_HANDLE ImageHandle)\n{\n  return gBS->UninstallMultipleProtocolInterfaces (ImageHandle, &gUniXNULoaderProtocolGuid, &mLoader, NULL);\n}\n", "")
     c_path.write_text(c, encoding="utf-8")
