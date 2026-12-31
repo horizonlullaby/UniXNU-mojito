@@ -66,13 +66,41 @@ def main() -> None:
     )
     bv_path.write_text(bv, encoding="utf-8")
 
-    # 4. Entry.S: add clean EL2 -> EL1 switch right before branching to kernel
+    # 4. Entry.S: paint 2nd CYAN square right after MMU off (proves cache flush + MMU off
+    # succeeded and we are branching straight into XNU), plus clean EL2 -> EL1 switch.
     es_path = root / "DarwinBootPkg/Driver/Entry.S"
     es = es_path.read_text(encoding="utf-8")
     es = replace_once(
         es,
         "  tlbi vmalle1\n  dsb sy\n  isb\n  br x1\n",
         "  tlbi vmalle1\n  dsb sy\n  isb\n"
+        "  // Paint 24x24 CYAN square (slot 1: x=width-84, y=height-48) with MMU off right before br x1\n"
+        "  ldr x4, [x0, #0x28]\n"
+        "  cbz x4, 7f\n"
+        "  ldr x9, [x0, #0x38]\n"
+        "  cbz x9, 7f\n"
+        "  ldr x10, [x0, #0x40]\n"
+        "  ldr x11, [x0, #0x48]\n"
+        "  subs x10, x10, #84\n"
+        "  b.lo 7f\n"
+        "  subs x11, x11, #48\n"
+        "  b.lo 7f\n"
+        "  madd x11, x11, x9, x4\n"
+        "  add x11, x11, x10, lsl #2\n"
+        "  mov w12, #0xFFFF\n"
+        "  movk w12, #0xFF00, lsl #16\n"
+        "  mov x10, #24\n"
+        "8:\n"
+        "  mov x13, #96\n"
+        "9:\n"
+        "  subs x13, x13, #4\n"
+        "  str w12, [x11, x13]\n"
+        "  b.ne 9b\n"
+        "  add x11, x11, x9\n"
+        "  subs x10, x10, #1\n"
+        "  b.ne 8b\n"
+        "  dsb sy\n"
+        "7:\n"
         "  mrs x9, CurrentEL\n"
         "  cmp x9, #8\n"
         "  b.ne 4f\n"
@@ -84,7 +112,7 @@ def main() -> None:
         "  eret\n"
         "4:\n"
         "  br x1\n",
-        "Entry.S EL2->EL1",
+        "Entry.S CYAN + EL2->EL1",
     )
     es_path.write_text(es, encoding="utf-8")
 
@@ -196,6 +224,17 @@ def main() -> None:
     )
     if n_free != 1:
         raise SystemExit(f"prepare-darwinboot-app: expected 1 FreePages guard match, found {n_free}")
+
+    # Flush only the actually written head (ALIGN_VALUE(Layout.Used, SIZE_2MB), ~138 MiB)
+    # instead of the full 4 GiB WindowSize, avoiding ~67M dc civac stalls with IRQs masked.
+    c, n_enter = re.subn(
+        r"DarwinEnter \(ArgsAddress, Address \+ Kernel\.Entry - Kernel\.Base, Address, WindowSize, Video\[0\], Video\[2\] \* Video\[4\]\);",
+        "DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, ALIGN_VALUE (Layout.Used, SIZE_2MB), Video[0], Video[2] * Video[4]);",
+        c,
+        count=1,
+    )
+    if n_enter != 1:
+        raise SystemExit(f"prepare-darwinboot-app: expected 1 DarwinEnter WindowSize match, found {n_enter}")
 
     # Replace DarwinBootEntry with standalone UEFI_APPLICATION entrypoint
     entry_pat = re.compile(
