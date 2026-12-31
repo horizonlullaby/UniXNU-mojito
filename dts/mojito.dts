@@ -60,7 +60,6 @@
 };
 
 // M1 first boot starts single-core; raise to 8 cores in M1.5/M2.
+// Note: UniXNU-sm8750-common's sm8750.dtsi defines &ufs / &ufsphy (disabled by
+// default, matching piano.dts); ShengUfs addresses SM8750 UFS MMIO directly.
 &cpu0 { status = "okay"; };
-
-&ufs_mem_hc { status = "okay"; };
-&ufs_mem_phy { status = "okay"; };
