@@ -225,11 +225,11 @@ def main() -> None:
     if n_free != 1:
         raise SystemExit(f"prepare-darwinboot-app: expected 1 FreePages guard match, found {n_free}")
 
-    # Flush only the actually written head (ALIGN_VALUE(Layout.Used, SIZE_2MB), ~138 MiB)
+    # Flush only the first 256 MiB (SIZE_256MB, covers 135 MiB kernel + ADT + boot_args)
     # instead of the full 4 GiB WindowSize, avoiding ~67M dc civac stalls with IRQs masked.
     c, n_enter = re.subn(
         r"DarwinEnter \(ArgsAddress, Address \+ Kernel\.Entry - Kernel\.Base, Address, WindowSize, Video\[0\], Video\[2\] \* Video\[4\]\);",
-        "DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, ALIGN_VALUE (Layout.Used, SIZE_2MB), Video[0], Video[2] * Video[4]);",
+        "DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, SIZE_256MB, Video[0], Video[2] * Video[4]);",
         c,
         count=1,
     )
