@@ -188,12 +188,14 @@ def main() -> None:
         "    DiagDraw (Line, 0);"
     )
     c = replace_once(c, old_alloc_fail, new_alloc_fail, "AllocateWindow XNU_RAM2 fallback")
-    c = replace_once(
+    c, n_free = re.subn(
+        r"if \(Address != 0\) \{ gBS->FreePages \(Address, EFI_SIZE_TO_PAGES \(([^)]+)\)\); \}",
+        r"if ((Address != 0) && !mUsingReservedWindow) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (\1)); }",
         c,
-        "  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }",
-        "  if ((Address != 0) && !mUsingReservedWindow) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }",
-        "Fail FreePages guard",
+        count=1,
     )
+    if n_free != 1:
+        raise SystemExit(f"prepare-darwinboot-app: expected 1 FreePages guard match, found {n_free}")
 
     # Replace DarwinBootEntry with standalone UEFI_APPLICATION entrypoint
     entry_pat = re.compile(
