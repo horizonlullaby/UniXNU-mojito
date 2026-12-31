@@ -1,0 +1,204 @@
+schema_version = 1
+
+[device]
+name = "mojito"
+soc = "SM8750"
+os_profile = "ipados-17.7.11-21H461"
+summary = "Lenovo Legion Y900 13 (TB522FU / mojito, SM8750P, Adreno 830, 16+512) initial Format-2 UniXNU scaffold targeting iPadOS 17.7.11 (21H461). Hardware parameters extracted from live TB522FU /sys/firmware/fdt; M1 kernel/payload CI build ready to dispatch on macos-26."
+
+[[area]]
+id = "configuration"
+status = "implemented"
+components = ["DarwinBoot", "XnuPrelink", "SoftwareAES"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", "porting.toml", "README.md"]
+inputs = ["Live TB522FU /sys/firmware/fdt dump, UniXNU SM8750 common feed (IssacL04/UniXNU-sm8750-common), and iPadOS 17.7.11 (21H461) profile."]
+configuration = ["board.toml schema_version = 2; board.name = mojito; soc = SM8750; os_profile = ipados-17.7.11-21H461."]
+procedure = ["Validate board.toml and porting.toml locally with UniXNU scripts, then dispatch .github/workflows/build-mojito.yml on macos-26."]
+findings = ["Initial Format-2 scaffold created with real TB522FU 16 GiB RAM, cmd-db, smem, ramoops and peripheral metadata."]
+completion = ["Board configuration passes UniXNU defconfig and porting-record static checks."]
+limits = ["First cloud build and on-device boot have not been run yet."]
+next_action = ["Push UniXNU-mojito to GitHub and run build-mojito.yml to produce M1 kernel.macho and payload.img."]
+evidence = [{ kind = "source", reference = "board.toml", result = "Format-2 board.toml and mojito_defconfig created." }]
+
+[[area]]
+id = "firmware"
+status = "planned"
+components = []
+paths = ["README.md"]
+inputs = ["Existing Y900 13 unlocked Stage 0 + UEFI (boot-compat.img) and UniXNU.efi already running on TB522FU."]
+configuration = ["Reuse existing Y900 13 UEFI + UniXNU.efi multi-boot entry instead of building a separate Mu-Silicium UEFI in M1."]
+procedure = ["Stage M1 kernel/payload via UniXNU.efi menu or fastboot boot without modifying existing macOS partitions."]
+findings = ["TB522FU already runs UniXNU.efi with working 3840x2560 GOP display."]
+completion = ["UniXNU.efi hands off M1 iPadOS kernel cleanly."]
+limits = ["Not yet tested on device with iPadOS 17.7.11 payload."]
+next_action = ["Test M1 payload handoff after CI build succeeds."]
+evidence = []
+
+[[area]]
+id = "cpu"
+status = "implemented"
+components = ["ArmCpu", "ArmDTPlatform"]
+paths = ["dts/mojito.dts", "configs/mojito_defconfig"]
+inputs = ["SM8750P 8-core Oryon topology, GICv3 at 0x16000000, 19.2 MHz generic timer."]
+configuration = ["CONFIG_XNU_ARMCPU, CONFIG_XNU_ARM_DT_PLATFORM, CONFIG_XNU_NATIVE_PAN, cpus=1 for M1 bring-up."]
+procedure = ["Build with mojito_defconfig and boot single-core first."]
+findings = ["dts/mojito.dts enables cpu0 for M1."]
+completion = ["Boot CPU reaches XNU verbose console and timer interrupts fire."]
+limits = ["Single CPU only in M1; 8-core SMP + SCMI PERF planned for M2."]
+next_action = ["Verify single-core boot log on screen."]
+evidence = [{ kind = "source", reference = "dts/mojito.dts", result = "cpu0 enabled on SM8750P DTS." }]
+
+[[area]]
+id = "memory"
+status = "implemented"
+components = []
+paths = ["dts/mojito.dts"]
+inputs = ["Live TB522FU 16 GiB FDT: 8 GiB @ 0xa00000000, 5 GiB @ 0x8c0000000, cmd-db @ 0x81c60000, smem @ 0x81d00000, ramoops @ 0xc2000000."]
+configuration = ["dts/mojito.dts declares 8 GiB contiguous high bank at 0xa00000000 with cmd-db/smem/ramoops reservations."]
+procedure = ["Verify UEFI memory map handoff matches TB522FU reservations on first boot."]
+findings = ["TB522FU live FDT reservations match SM8750 layout (cmd-db 0x81c60000, smem 0x81d00000, ramoops 0xc2000000)."]
+completion = ["Kernel adopts high DRAM cleanly without colliding with firmware carveouts."]
+limits = ["Not yet booted on device."]
+next_action = ["Verify memory adoption on first boot."]
+evidence = [{ kind = "source", reference = "dts/mojito.dts", result = "Real TB522FU memory and reserved-memory nodes written." }]
+
+[[area]]
+id = "storage"
+status = "implemented"
+components = ["ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot", "AppleKeyStoreState"]
+paths = ["scripts/prepare-shengufs-*.py", "scripts/prepare-ufs-policies.py", "scripts/prepare-xnu-root-auth.py", "configs/mojito_defconfig"]
+inputs = ["SM8750P UFS 4.0 at 0x1d84000, iPadOS 17.7.11 21H461 OS/SystemOS DMGs."]
+configuration = ["SM8750 ShengUfs GCC/SMMU/PHY/SSU patches plus native-ufs-probe=4 for M1 read-only UFS probe."]
+procedure = ["Run M1 with native-ufs-probe=4 before mounting a dedicated iPadOS APFS root window."]
+findings = ["Reuses SM8750 ShengUfs bring-up scripts proven on SM8750."]
+completion = ["UFS 4.0 LUN0 INQUIRY and GPT read succeed; then mount iPadOS APFS root."]
+limits = ["M1 starts with read-only probe so existing macOS partitions stay untouched."]
+next_action = ["Confirm UFS probe on Y900 13, then assign dedicated non-destructive iPadOS root window."]
+evidence = [{ kind = "source", reference = "configs/mojito_defconfig", result = "ShengUfs, RamBlock, VerifiedRoot and AppleKeyStoreState enabled." }]
+
+[[area]]
+id = "display"
+status = "implemented"
+components = ["GopFramebuffer"]
+paths = ["board.toml"]
+inputs = ["BOE NT36536E 38 DVT2 3840x2560 120 Hz dual-DSI panel initialized by Y900 UEFI GOP; dual KTZ8869A/B backlight @ I2C10/11 0x11."]
+configuration = ["GopFramebuffer + offline-legacy-gop=1 + display-scale=2."]
+procedure = ["Boot through Y900 UEFI GOP framebuffer for M1 console and SpringBoard bring-up."]
+findings = ["Y900 UEFI already hands off an active 3840x2560 linear GOP framebuffer."]
+completion = ["Verbose boot log and iPadOS UI render on panel."]
+limits = ["DPU 120 Hz direct scanout and dual KTZ8869A/B backlight driver planned for M2."]
+next_action = ["Confirm GOP console output on first M1 boot."]
+evidence = [{ kind = "source", reference = "board.toml", result = "GopFramebuffer configured." }]
+
+[[area]]
+id = "input"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Novatek NT36536 SPI @ 0xa90000 (reset GPIO161, irq GPIO162), Lenovo Tab Pen Plus/Pro, lenovo_kb Pogo keyboard."]
+configuration = ["Buttons node declared in board.toml; NT36536 touch driver joins after M1 kernel boot."]
+procedure = ["Port EldenNvt36536 with novatek_ts_38_new_fw.bin and 3840x2560 coordinates in M1.5/M2."]
+findings = ["IRQ GPIO 162 matches Y700 Gen 4 (elden)."]
+completion = ["Multi-touch and stylus work on iPadOS 17.7.11."]
+limits = ["Not linked in M1 first-boot kernel."]
+next_action = ["Add NT36536 SPI touch after first boot reaches userland."]
+evidence = []
+
+[[area]]
+id = "gpu"
+status = "planned"
+components = []
+paths = ["configs/mojito_defconfig"]
+inputs = ["Adreno 830 (0x44050001) + NativeAdrenoMetalV2 from UNIXNU_elden."]
+configuration = ["Disabled in M1; planned for M2."]
+procedure = ["Port EldenGpu + NativeAdrenoMetalV2 once M1 boots to userland."]
+findings = ["Same Adreno 830 silicon as Y700 Gen 4 (elden)."]
+completion = ["NativeAdrenoMetalV2 hardware acceleration active on iPadOS."]
+limits = ["Software GOP only in M1."]
+next_action = ["Enable in M2."]
+evidence = []
+
+[[area]]
+id = "network"
+status = "planned"
+components = []
+paths = ["dts/mojito.dts"]
+inputs = ["Qualcomm WCN7861 Wi-Fi 7 / Bluetooth."]
+configuration = ["wlan and bluetooth DT nodes declared in dts/mojito.dts; drivers join in M2."]
+procedure = ["Port EldenWifi / EldenBluetooth with TB522FU WCN firmware in M2."]
+findings = ["Same WCN7861 chip as Y700 Gen 4 (elden)."]
+completion = ["Wi-Fi and Bluetooth A2DP functional."]
+limits = ["Planned for M2."]
+next_action = ["Integrate WCN7861 drivers in M2."]
+evidence = []
+
+[[area]]
+id = "audio"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Bluetooth A2DP + 6x AW88461 + WCD939x."]
+configuration = ["Internal speakers locked off until calibrated attenuation."]
+procedure = ["Bring up Bluetooth A2DP first in M2; internal 6-speaker amps in M3."]
+findings = ["6x AW88461 topology captured in live FDT."]
+completion = ["Bluetooth A2DP playback works safely."]
+limits = ["Planned for M2/M3."]
+next_action = ["Enable BT A2DP with WCN7861 in M2."]
+evidence = []
+
+[[area]]
+id = "power"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["PMK8550 / ADSP PMIC GLINK."]
+configuration = ["sleep-disabled=1 for M1."]
+procedure = ["Port EldenPmicGlink battery/thermal telemetry in M2."]
+findings = ["Same PMK8550 platform as Y700 Gen 4 (elden)."]
+completion = ["Battery health UI and safe read-only thermal telemetry active."]
+limits = ["Planned for M2."]
+next_action = ["Integrate PMIC GLINK in M2."]
+evidence = []
+
+[[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = ["README.md"]
+inputs = ["Live TB522FU props and FDT inspection."]
+configuration = ["ro.boot.baseband=apq; Wi-Fi-only tablet."]
+procedure = ["Confirmed via live M0 dump."]
+findings = ["TB522FU is a Wi-Fi-only tablet with no cellular baseband."]
+completion = ["Permanently out of scope."]
+limits = ["No cellular hardware."]
+next_action = ["None."]
+evidence = []
+
+[[area]]
+id = "packaging"
+status = "implemented"
+components = []
+paths = [".github/workflows/build-mojito.yml", "scripts/package.sh"]
+inputs = ["UniXNU Format-2 build workflow on GitHub Actions macos-26 runner."]
+configuration = ["Builds kernel.macho, hardware.dtb and payload.img via build-mojito.yml."]
+procedure = ["Push UniXNU-mojito to GitHub and dispatch build-mojito.yml."]
+findings = ["Workflow mirrors SM8750 UniXNU-piano kernel/payload build pipeline without Xiaomi UEFI dependency."]
+completion = ["CI produces mojito-ipados-17-m1 artifacts cleanly."]
+limits = ["First CI run pending repository push."]
+next_action = ["Run build-mojito.yml on GitHub Actions."]
+evidence = [{ kind = "source", reference = ".github/workflows/build-mojito.yml", result = "macos-26 CI build workflow created." }]
+
+[[area]]
+id = "diagnostics"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["UEFI GOP verbose screen output (-v debug=0x14e) and ramoops @ 0xc2000000."]
+configuration = ["Verbose GOP boot-args enabled for M1 bring-up."]
+procedure = ["Capture on-screen verbose boot log and panic screen on first M1 boot."]
+findings = ["ramoops region confirmed at 0xc2000000 (0xc0000) in live TB522FU FDT."]
+completion = ["Boot checkpoints and panic logs are observable on screen."]
+limits = ["USB-CDC console planned for M2."]
+next_action = ["Capture first M1 verbose boot output."]
+evidence = []
+

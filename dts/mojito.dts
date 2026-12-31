@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Lenovo Legion Y900 13 (TB522FU / mojito, SM8750P) hardware description.
+// Derived from live /sys/firmware/fdt dump captured on TB522FU 16+512 (2026-12-30).
+
+/dts-v1/;
+/include/ "sm8750.dtsi"
+
+/ {
+	model = "Lenovo Legion Y900 13";
+	compatible = "lenovo,mojito", "lenovo,tb522fu", "qcom,sm8750";
+
+	// Largest contiguous high RAM bank from live TB522FU 16 GiB FDT:
+	// 0x0a_00000000 .. 0x0c_00000000 (8 GiB contiguous).
+	// Additional 5 GiB bank exists at 0x08_c0000000 .. 0x0a_00000000.
+	memory@a00000000 {
+		device_type = "memory";
+		reg = <0xa 0x00000000 0x2 0x00000000>;
+	};
+
+	// Reserved regions confirmed from live TB522FU FDT.
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		aop_cmd_db_mem: cmd-db@81c60000 {
+			compatible = "qcom,cmd-db";
+			reg = <0x0 0x81c60000 0x0 0x20000>;
+			no-map;
+		};
+
+		smem_mem: smem@81d00000 {
+			compatible = "qcom,smem";
+			reg = <0x0 0x81d00000 0x0 0x200000>;
+			no-map;
+		};
+
+		ramoops_mem: ramoops@c2000000 {
+			reg = <0x0 0xc2000000 0x0 0xc0000>;
+			no-map;
+		};
+	};
+
+	// Radio nodes exported for iPadOS wifid/bluetoothd (WCN7861).
+	wlan {
+		compatible = "qcom,wcn7861", "qcom,wcn7850";
+		unixnu,adt-name = "wlan";
+		status = "okay";
+	};
+
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn7861-bt", "qcom,wcn7850-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <8000000>;
+		status = "okay";
+	};
+};
+
+// M1 first boot starts single-core; raise to 8 cores in M1.5/M2.
+&cpu0 { status = "okay"; };
+
+&ufs_mem_hc { status = "okay"; };
+&ufs_mem_phy { status = "okay"; };
