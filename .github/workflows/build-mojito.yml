@@ -89,7 +89,7 @@ jobs:
         run: |
           ./unixnu tree -D ../device > /tmp/s4.log 2>&1 || { tail -40 /tmp/s4.log; exit 1; }
 
-      - name: Apply SM8750 ShengUfs clock/SMMU patches (Y900 M2: active bank 82 takeover)
+      - name: "Apply SM8750 ShengUfs clock/SMMU patches (Y900 M2 active bank 82 takeover)"
         working-directory: UniXNU
         run: |
           python3 ../device/scripts/prepare-shengufs-gcc.py out
