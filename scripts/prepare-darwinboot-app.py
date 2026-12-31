@@ -152,6 +152,49 @@ def main() -> None:
         "EL1/EL2 check",
     )
 
+    # Fallback to Y900 13 pre-mapped XNU_RAM2 (0x0a00000000..0x0c00000000, 8 GiB clean contiguous RAM)
+    # when UEFI DXE only exposes low conventional RAM (~181 MiB) in GetMemoryMap().
+    c = replace_once(
+        c,
+        "STATIC EFI_HANDLE  mImage;\n",
+        "STATIC EFI_HANDLE  mImage;\nSTATIC BOOLEAN     mUsingReservedWindow = FALSE;\n",
+        "mUsingReservedWindow global",
+    )
+    old_alloc_fail = (
+        "  if (EFI_ERROR (Status)) {\n"
+        "    CHAR16 Line[96];\n"
+        "    UINTN  Row = 1;\n"
+        "    UnicodeSPrint (Line, sizeof (Line), L\"NO WINDOW %lx BIG RUN %lx @ %lx\", WindowSize, BestBytes, BestStart);\n"
+        "    DiagDraw (Line, 0);"
+    )
+    new_alloc_fail = (
+        "  if (EFI_ERROR (Status) && (WindowSize <= 0x1e0000000ULL)) {\n"
+        "    // Y900 13 (boot-compat.img) maps XNU_RAM2 0x08c0000000..0x0c00000000 as WB cacheable\n"
+        "    // reserved RAM outside DXE EfiConventionalMemory. Place the window at 0x0a00000000.\n"
+        "    Candidate = ALIGN_VALUE (0x0a00000000ULL, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));\n"
+        "    if (Candidate + WindowSize <= 0x0c00000000ULL) {\n"
+        "      CHAR16 Line[96];\n"
+        "      *Address = Candidate;\n"
+        "      mUsingReservedWindow = TRUE;\n"
+        "      Status = EFI_SUCCESS;\n"
+        "      UnicodeSPrint (Line, sizeof (Line), L\"Y900 XNU_RAM2 @ %lx SIZE %lx\", Candidate, WindowSize);\n"
+        "      DiagDraw (Line, 0);\n"
+        "    }\n"
+        "  }\n"
+        "  if (EFI_ERROR (Status)) {\n"
+        "    CHAR16 Line[96];\n"
+        "    UINTN  Row = 1;\n"
+        "    UnicodeSPrint (Line, sizeof (Line), L\"NO WINDOW %lx BIG RUN %lx @ %lx\", WindowSize, BestBytes, BestStart);\n"
+        "    DiagDraw (Line, 0);"
+    )
+    c = replace_once(c, old_alloc_fail, new_alloc_fail, "AllocateWindow XNU_RAM2 fallback")
+    c = replace_once(
+        c,
+        "  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }",
+        "  if ((Address != 0) && !mUsingReservedWindow) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }",
+        "Fail FreePages guard",
+    )
+
     # Replace DarwinBootEntry with standalone UEFI_APPLICATION entrypoint
     entry_pat = re.compile(
         r"EFI_STATUS\s+EFIAPI\s+DarwinBootEntry\s*\(EFI_HANDLE ImageHandle,\s*EFI_SYSTEM_TABLE \*SystemTable\)\s*\{.*?\}\s*$",
