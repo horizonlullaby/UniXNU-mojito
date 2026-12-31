@@ -134,6 +134,7 @@ jobs:
           mkdir -p "$MOUNT"
           hdiutil attach -readonly -nobrowse -noautofsck -mountpoint "$MOUNT" \
             "$IPSW/044-76040-038.dmg" > /tmp/s4e.log 2>&1 || { cat /tmp/s4e.log; exit 1; }
+          mkdir -p build
           python3 scripts/make-data-seed.py "$MOUNT" "$SEED" --gib 3 --build 21H461 --skip-setup \
             > /tmp/s4f.log 2>&1 || { hdiutil detach "$MOUNT" || true; tail -80 /tmp/s4f.log; exit 1; }
           hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
