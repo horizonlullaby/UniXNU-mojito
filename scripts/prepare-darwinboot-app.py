@@ -185,7 +185,52 @@ def main() -> None:
     c = replace_once(
         c,
         "STATIC EFI_HANDLE  mImage;\n",
-        "STATIC EFI_HANDLE  mImage;\nSTATIC BOOLEAN     mUsingReservedWindow = FALSE;\n",
+        "STATIC EFI_HANDLE  mImage;\n"
+        "STATIC BOOLEAN     mUsingReservedWindow = FALSE;\n"
+        "STATIC VOID DiagDraw (CONST CHAR16 *Text, UINTN Row);\n\n"
+        "STATIC VOID Y900Smc4 (UINT64 *X0, UINT64 *X1, UINT64 *X2, UINT64 *X3)\n"
+        "{\n"
+        "  register UINT64 r0 __asm__ (\"x0\") = *X0;\n"
+        "  register UINT64 r1 __asm__ (\"x1\") = *X1;\n"
+        "  register UINT64 r2 __asm__ (\"x2\") = *X2;\n"
+        "  register UINT64 r3 __asm__ (\"x3\") = *X3;\n"
+        "  __asm__ volatile (\n"
+        "    \"smc #0\"\n"
+        "    : \"+r\" (r0), \"+r\" (r1), \"+r\" (r2), \"+r\" (r3)\n"
+        "    :\n"
+        "    : \"x4\", \"x5\", \"x6\", \"x7\", \"x8\", \"x9\", \"x10\", \"x11\",\n"
+        "      \"x12\", \"x13\", \"x14\", \"x15\", \"x16\", \"x17\", \"cc\", \"memory\"\n"
+        "  );\n"
+        "  *X0 = r0; *X1 = r1; *X2 = r2; *X3 = r3;\n"
+        "}\n\n"
+        "STATIC VOID Y900RelaxGunyahWdog (BOOLEAN Draw)\n"
+        "{\n"
+        "  UINT64 x0, x1, x2, x3;\n"
+        "  UINT64 st0, st1;\n"
+        "  CHAR16 Line[96];\n"
+        "  // 1. Read Gunyah Virtual WDT status (0x86000006)\n"
+        "  x0 = 0x86000006ULL; x1 = 0; x2 = 0; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  st0 = x1;\n"
+        "  // 2. Pet WDT (0x86000007, matches Y900 UniXNU.efi 'DarwinBoot final ping')\n"
+        "  x0 = 0x86000007ULL; x1 = 0; x2 = 0; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  // 3. Disarm WDT (0x86000005, x1=2) so early XNU boot/panic screen is never cut off\n"
+        "  x0 = 0x86000005ULL; x1 = 2ULL; x2 = 0; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  // 4. Also extend bark/bite to 60s/120s (0x86000008) + pet again in case disarm is ignored\n"
+        "  x0 = 0x86000008ULL; x1 = 60000ULL; x2 = 120000ULL; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  x0 = 0x86000007ULL; x1 = 0; x2 = 0; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  x0 = 0x86000006ULL; x1 = 0; x2 = 0; x3 = 0;\n"
+        "  Y900Smc4 (&x0, &x1, &x2, &x3);\n"
+        "  st1 = x1;\n"
+        "  if (Draw) {\n"
+        "    UnicodeSPrint (Line, sizeof (Line), L\"WDOG ST %lx -> %lx\", st0, st1);\n"
+        "    DiagDraw (Line, 1);\n"
+        "  }\n"
+        "}\n",
         "mUsingReservedWindow global",
     )
     old_alloc_fail = (
@@ -207,6 +252,7 @@ def main() -> None:
         "      Status = EFI_SUCCESS;\n"
         "      UnicodeSPrint (Line, sizeof (Line), L\"Y900 XNU_RAM2 @ %lx SIZE %lx\", Candidate, WindowSize);\n"
         "      DiagDraw (Line, 0);\n"
+        "      Y900RelaxGunyahWdog (TRUE);\n"
         "    }\n"
         "  }\n"
         "  if (EFI_ERROR (Status)) {\n"
@@ -225,11 +271,11 @@ def main() -> None:
     if n_free != 1:
         raise SystemExit(f"prepare-darwinboot-app: expected 1 FreePages guard match, found {n_free}")
 
-    # Flush only the first 256 MiB (SIZE_256MB, covers 135 MiB kernel + ADT + boot_args)
-    # instead of the full 4 GiB WindowSize, avoiding ~67M dc civac stalls with IRQs masked.
+    # Also relax Gunyah virtual watchdog right after ExitBootServices (pure SMC, no gBS)
+    # and flush only SIZE_256MB before entering XNU.
     c, n_enter = re.subn(
         r"DarwinEnter \(ArgsAddress, Address \+ Kernel\.Entry - Kernel\.Base, Address, WindowSize, Video\[0\], Video\[2\] \* Video\[4\]\);",
-        "DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, SIZE_256MB, Video[0], Video[2] * Video[4]);",
+        "Y900RelaxGunyahWdog (FALSE);\n        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, SIZE_256MB, Video[0], Video[2] * Video[4]);",
         c,
         count=1,
     )
