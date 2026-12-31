@@ -89,20 +89,17 @@ jobs:
         run: |
           ./unixnu tree -D ../device > /tmp/s4.log 2>&1 || { tail -40 /tmp/s4.log; exit 1; }
 
-      - name: Apply SM8750 ShengUfs clock/SMMU/PHY patches
+      - name: Apply SM8750 ShengUfs clock/SMMU patches (Y900 M2: active bank 82 takeover)
         working-directory: UniXNU
         run: |
           python3 ../device/scripts/prepare-shengufs-gcc.py out
           python3 ../device/scripts/prepare-shengufs-smmu-upstream.py out
           python3 ../device/scripts/prepare-shengufs-root-window.py out
-          python3 ../device/scripts/prepare-shengufs-adopt-nosmmu.py out
           python3 ../device/scripts/prepare-shengufs-mcq-legacy.py out
           python3 ../device/scripts/prepare-shengufs-queue-print.py out
           python3 ../device/scripts/prepare-shengufs-pmc-reset.py out
-          python3 ../device/scripts/prepare-shengufs-smmu-readonly.py out
           python3 ../device/scripts/prepare-shengufs-power-mode.py out
           python3 ../device/scripts/prepare-shengufs-root-debug.py out
-          python3 ../device/scripts/prepare-shengufs-phy-power.py out
           python3 ../device/scripts/prepare-shengufs-wake-device.py out
 
       - name: Sign verified-root policies

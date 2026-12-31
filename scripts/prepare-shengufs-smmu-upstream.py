@@ -22,6 +22,15 @@ Two differences remain, and both come from the device rather than the code:
 Also widens the two mapPhys calls and the survey guard in NativeUfs.cpp, and
 keeps the IDR reads in the refusal panic.
 
+Y900/UniXNU M2: the vendored SM8750 planner is also patched (in the header
+itself, see vendor/SmmuTakeover-sm8750.h) to take over our own stream's active
+stage-1 bank (SCTLR=0x67 after the UEFI handoff) and clear SCTLR.M in place,
+leaving SMR/S2CR and the UEFI tables untouched. The Y900 macOS v0.5.7
+NativeUfs disassembly (BOOT.BIN fileset entry com.unixnu.driver.NativeUfs) is
+the reference: it takes the apps-SMMU lock, requires SCTLR.M=0 on entry and
+then builds a 0x2000-byte identity page table, sets TCR=0x0080351c,
+MAIR=0x000444ff, SCTLR=0x67, and TLBIALLNSNH+sTLBGSYNC.
+
 SPDX-License-Identifier: BSD-2-Clause-Patent
 """
 
@@ -69,6 +78,14 @@ def main() -> int:
     root = pathlib.Path(args.root)
 
     vendor = VENDOR.read_text()
+    # The Y900 M2 active-stage-1 handling lives in the vendored header. Fail
+    # loudly if a future edit drops it instead of silently building the old
+    # "reserved context bank not bypass" rejection for SCTLR=0x67.
+    for marker in ("A bank that belongs to this stream alone is safe to take over in place",
+                   "Drop translation in place; SMR/S2CR stay untouched"):
+        if marker not in vendor:
+            print(f"  !! vendored SmmuTakeover-sm8750.h is missing the Y900 active-bank block: {marker}", file=sys.stderr)
+            return 1
     headers = 0
     for path in root.rglob("SmmuTakeover.h"):
         if "ShengUfs" not in str(path):

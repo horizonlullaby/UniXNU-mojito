@@ -1,5 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
+//
+// Y900 13 (TB522FU / mojito) M2 note, from the v0.5.7 macOS BOOT.BIN NativeUfs
+// (com.unixnu.driver.NativeUfs, esp-v057-orig.img @0x108410 + fileset fileoff
+// 0xb1acb0, __text 0xfffffff00b839ae0): the macOS driver takes the apps-SMMU
+// lock word (atomic cmpxchg, "apps SMMU lock timeout" path), accepts only a
+// bank whose SCTLR.M is already 0, then allocates a 0x2000-byte identity page
+// table, programs TTBR0 (CB+0x20/0x24), TCR (CB+0x30 = 0x0080351c, +4 for the
+// 32-bit IDR2 encoding), MAIR (CB+0x38 = 0x000444ff), sets SCTLR=0x67, reads
+// TCR/SCTLR back ("identity context readback"), writes TLBIALLNSNH (0x68) +
+// sTLBGSYNC (0x70) and logs "NativeUfs: stage-1 active SID=60". It never
+// rewrites SMR/S2CR when stream 0x60's exclusive slot already points at bank 82.
+// The iPadOS UEFI hands off with that bank still translating (SCTLR=0x67,
+// CBAR=0x10000, CBA2R=1). ShengUfs only needs physical pass-through, so the
+// planner below also accepts an exclusively owned active bank and
+// configureUfsSmmu() clears SCTLR.M in place before the normal bypass checks.
+// SMR[slot], S2CR[slot] and the UEFI page tables are left untouched.
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 static constexpr unsigned kUfsSmmuMapBytes = 0x100000; // PKX110 live.dtb: apps-smmu@15000000.
 #else
@@ -79,8 +95,16 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
     }
   }
   uint32_t sctlr = read((p.pages + p.bank) * 4096);
-  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
-                                (read(0x1800 + 4 * p.bank) & ~1U)))) {
+  uint32_t cbar = read(0x1000 + 4 * p.bank);
+  uint32_t cba2r = read(0x1800 + 4 * p.bank);
+  // Y900/UniXNU handoff: our own stream's bank (82) can arrive with stage 1
+  // already on (SCTLR=0x67, the UEFI page tables; CBAR=0x10000, CBA2R=1).
+  // A bank that belongs to this stream alone is safe to take over in place:
+  // configureUfsSmmu() clears SCTLR.M after the caller has stopped the queue.
+  // A bypass bank keeps the original, stricter rule; another stream's active
+  // bank (or any unexpected CBAR/CBA2R value) is still refused.
+  if ((sctlr & 1) ? (!p.reuse || cbar != 0x10000 || (cba2r & ~1U))
+                  : (p.reuse && (sctlr || cbar != 0x10000 || (cba2r & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
   }
   if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
@@ -123,7 +147,13 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read 
 {
   if (p.error) return p.error;
   unsigned cb = (p.pages + p.bank) * 4096;
-  if (!p.reuse) write(cb, 0);
+  // An exclusively owned bank may still translate with the boot loader's stage-1
+  // tables (SCTLR.M=1, 0x67 on Y900). The caller has already stopped the queue.
+  // Drop translation in place; SMR/S2CR stay untouched because they already
+  // select this bank for stream 0x60. SCTLR.M=0 + CBA2R.VA64=1 makes the full
+  // 40-bit DMA range pass through as physical addresses; syncUfsSmmu() then
+  // invalidates the stale stage-1 TLB entries.
+  if (read(cb) != 0) write(cb, 0);
   if (read(cb) != 0) return "SMMU bypass disable readback";
   // Set VA64 before exposing a newly allocated stream. Repair an exclusive
   // existing 32-bit bypass too; do not silently reuse the faulty state.
