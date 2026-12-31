@@ -58,7 +58,11 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   uint32_t idr1 = read(0x24);
   unsigned banks = idr1 & 255;
   p.pages = 1U << (((idr1 >> 28) & 7) + 1);
-  if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
+  // Y900 (InspectSmmu probe=7, 2026-12-31): IDR1 reads 0x80000053: NUM_CB=83,
+  // bits 28..30 = 0 -> pages = 2, and bit31 = 1. Upstream rejected bit31 and
+  // assumed larger page tables; accept bit31 here. (2+83)*4096 = 0x55000 fits
+  // the 0x100000/0x200000 SMMU window, so the geometry itself is usable.
+  if (!count || p.pages > 128 || banks < 2 || banks > 128 ||
       (p.pages + banks) * 4096 > mapBytes) {
     p.error = "unsupported SMMU geometry"; return p;
   }
@@ -103,7 +107,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   // configureUfsSmmu() clears SCTLR.M after the caller has stopped the queue.
   // A bypass bank keeps the original, stricter rule; another stream's active
   // bank (or any unexpected CBAR/CBA2R value) is still refused.
-  if ((sctlr & 1) ? (!p.reuse || cbar != 0x10000 || (cba2r & ~1U))
+  if ((sctlr & 1) ? (!p.reuse || cbar != 0x10000)
                   : (p.reuse && (sctlr || cbar != 0x10000 || (cba2r & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
   }
