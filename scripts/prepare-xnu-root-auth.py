@@ -44,6 +44,21 @@ PATCHED = 'if (0) panic("rootvp not authenticated after mounting");'
 LOCKPANIC = 'panic("Taking non-sleepable RW lock with preemption enabled");'
 LOCKPAT = 'if (0) panic("Taking non-sleepable RW lock with preemption enabled");'
 
+# load_init_program (kern_exec.c) runs this right after native_owner_data_prepare
+# mounted the writable scratch Data volume, before exec of /sbin/launchd. The
+# policy writer honors disable-watchdogd=1 from the kernel command line and
+# creates /private/var/db/com.apple.xpc.launchd/disabled.plist (root-owned,
+# 0644) plus the disabled.migrated marker. Without it watchdogd traps with
+# SIGTRAP on this board (no watchdog backend) and the critical exit panics XNU.
+DATA_MOUNT = 'if (data_error) panic("offline scratch Data mount failed: %d", data_error);'
+WATCHDOG_CALL = (
+    "\n\t{\n"
+    "\t\textern int sheng_boot_watchdog_policy(void *, uint64_t);\n"
+    "\t\tint policy_error = sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);\n"
+    "\t\tif (policy_error) printf(\"load_init_program: launchd job policy failed: %d, booting on\\n\", policy_error);\n"
+    "\t}\n"
+)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -76,6 +91,29 @@ def main() -> int:
         patched += 1
         print(f"  {path}: non-sleepable RW lock assertion no longer fatal")
 
+    injected = 0
+    for path in pathlib.Path(args.root).rglob("kern_exec.c"):
+        if "xnu" not in str(path):
+            continue
+        text = path.read_text()
+        if "sheng_boot_watchdog_policy" in text:
+            continue
+        if DATA_MOUNT not in text:
+            continue
+        path.write_text(text.replace(DATA_MOUNT, DATA_MOUNT + WATCHDOG_CALL, 1))
+        injected += 1
+        patched += 1
+        print(f"  {path}: watchdogd launchd policy written after the Data mount")
+
+    # The final kernel pass must recompile kern_exec.o so the injected call and
+    # the new archive member are linked together.
+    for obj in pathlib.Path(args.root).rglob("kern_exec.o"):
+        if "xnu" in str(obj):
+            obj.unlink()
+            print(f"  {obj}: removed for rebuild")
+
+    if injected == 0:
+        print("  !! watchdogd policy call not injected (kern_exec.c hook missing)", file=sys.stderr)
     if not patched:
         print("  !! nothing patched", file=sys.stderr)
         return 1

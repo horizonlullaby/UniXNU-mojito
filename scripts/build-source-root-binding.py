@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
-"""Compile package/SourceRootBinding.cpp and the Pagani overlay stubs into an archive.
+"""Compile the owner root/Data hooks into libSourceRootBinding.a for XNU_EXTRA_LD_ARCHIVES.
 
-The kernel's owner SystemOS/root checks (XNU_OWNER_ROOT_AUDIT/ROOT_TRUST and
-XNU_OWNER_CACHE_MOUNT) call native_verified_block_root_authorized() and
-native_verified_block_volume_device(). Those live in SourceRootBinding.cpp and
-walk the IOMedia registry down to the UFS window's
-native_ufs_block_authenticates(). Adapted from UniXNU-sheng (same ShengUfs).
-
-PaganiOverlayStubs.cpp supplies the two weak-import targets the device patch
-series references when the optional PaganiHaptics/PaganiTorch drivers are not
-linked; their boot arguments are never passed on this board.
-
-Uses the C++ compile recipe of IOPlatformExpert.cpp, exactly as the other
-package archive builders reuse an XNU compile record.
+- SourceRootBinding.cpp: owner root/SystemOS authorization hooks (UniXNU-sheng, same ShengUfs).
+- PaganiOverlayStubs.cpp: link targets for optional Pagani overlay weak imports.
+- BootWatchdogPolicy.c: writes launchd's disabled.plist for com.apple.watchdogd when
+  disable-watchdogd=1 is on the command line (called from load_init_program after the
+  Data mount, injected by prepare-xnu-root-auth.py).
 """
 import hashlib
 import json
@@ -37,13 +30,19 @@ def find_source(name):
     return found
 
 
-recipe_path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
-if not recipe_path.is_file():
-    raise SystemExit(f'compile recipe missing: {recipe_path}')
-record = json.loads(recipe_path.read_text().strip().rstrip(','))
+def load_recipe(*names):
+    for name in names:
+        path = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / name
+        if path.is_file():
+            return json.loads(path.read_text().strip().rstrip(','))
+    raise SystemExit(f'compile recipe missing: tried {names}')
 
 
-def compile_command(source, obj):
+cpp_record = load_recipe('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
+c_record = load_recipe('bsd/DEVELOPMENT/kern_exec.o.json', 'bsd/DEVELOPMENT/bsd_init.o.json')
+
+
+def compile_command(record, source, obj):
     command, i = [], 0
     arguments = record['arguments']
     while i < len(arguments):
@@ -66,12 +65,17 @@ def compile_command(source, obj):
     return command
 
 
+jobs = [
+    ('SourceRootBinding.cpp', cpp_record),
+    ('PaganiOverlayStubs.cpp', cpp_record),
+    ('BootWatchdogPolicy.c', c_record),
+]
 objects = []
 report_sources = []
-for name in ('SourceRootBinding.cpp', 'PaganiOverlayStubs.cpp'):
+for name, record in jobs:
     source = find_source(name)
     obj = OUT / (Path(name).stem + '.o')
-    result = subprocess.run(compile_command(source, obj), cwd=record['directory'],
+    result = subprocess.run(compile_command(record, source, obj), cwd=record['directory'],
                             capture_output=True, text=True)
     (OUT / (Path(name).stem + '.log')).write_text(result.stdout + result.stderr)
     if result.returncode != 0:
@@ -92,4 +96,4 @@ subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects]],
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'link_variable': 'XNU_EXTRA_LD_ARCHIVES',
 }, indent=2) + '\n')
-print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o (ARM64 Mach-O) ->', archive)
+print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o + BootWatchdogPolicy.o ->', archive)

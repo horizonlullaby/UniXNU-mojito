@@ -143,9 +143,6 @@ display-rotation = 0
 
 [adt.defaults.u32]
 sleep-disabled = 1
-# Backs kern.hv_vmm_present: without it watchdogd traps with SIGTRAP and the
-# critical-process exit panics XNU once /private/var (Data) is mounted.
-vmm-present = 1
 
 [adt.product.string]
 model = "mojito"

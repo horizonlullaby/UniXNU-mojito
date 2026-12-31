@@ -18,3 +18,17 @@ extern "C" void pagani_torch_ios_commit(int plugin_visible)
 {
     (void)plugin_visible;
 }
+
+// Weak-import hooks of the sheng BootWatchdogPolicy.c bring-up policy. This
+// board links no BootLog/BootProgress startup-result writer and no display
+// readiness waiter, so keep the policy writer's guarded calls harmless.
+extern "C" void boot_log_startup_result(const char *stage, int result)
+{
+    (void)stage;
+    (void)result;
+}
+
+extern "C" void sheng_wait_display_ready(unsigned int timeout_ms)
+{
+    (void)timeout_ms;
+}
