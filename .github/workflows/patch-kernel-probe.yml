@@ -29,12 +29,12 @@ jobs:
           path: UniXNU
           fetch-depth: 1
 
-      - name: Fetch Mu-Silicium Font.h
+      - name: Fetch Mu-Silicium Font.h (u64 GLYPH_FONT format)
         run: |
           mkdir -p uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
-          gh api "repos/Project-Silicium/Mu-Silicium/contents/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h" --jq .content | base64 -d \
+          gh api "repos/Project-Silicium/Mu-Silicium/contents/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h?ref=d7086775b4b1d2020ebe7bf5e1de5af50017fb47" --jq .content | base64 -d \
             > uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
-          ls -lh uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
+          head -5 uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
 
       - name: Download compiled kernel.macho from run
         run: |
@@ -42,22 +42,23 @@ jobs:
           gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n mojito-ipados-17-m1 -D work
           ls -lh work/kernel.macho
 
-      - name: Apply entry probes (Stage 1 Blue, Stage 2 Magenta) + Panic Screen + Seal corecrypto POST
+      - name: Apply entry probes (Stage 1 Blue, Stage 2 Magenta) + Panic Screen
         run: |
           cp work/kernel.macho work/kernel-probe.macho
           PYTHONPATH="$PWD/UniXNU/scripts" UNIXNU_UEFI="$PWD/uefi" \
             python3 UniXNU/scripts/patch-xnu-entry-probe.py work/kernel-probe.macho --panic-screen --no-reset
-          PYTHONPATH="$PWD/UniXNU/scripts" \
-            python3 UniXNU/scripts/seal-source-crypto-kernel.py work/kernel-probe.macho \
-            --kernel-args "-v serial=0 debug=0x14e cpus=1 kt_fixed_zones=240 sheng-pmgr=2 -no_corpses offline-legacy-gop=1 disable-watchdogd=1 log=1"
-          ls -lh work/kernel-probe.macho work/kernel-probe.macho.crypto-hmac.json
-          cat work/kernel-probe.macho.crypto-hmac.json
+          if grep -qa '_source_corecrypto14_bootstrap' work/kernel-probe.macho; then
+            PYTHONPATH="$PWD/UniXNU/scripts" \
+              python3 UniXNU/scripts/seal-source-crypto-kernel.py work/kernel-probe.macho \
+              --kernel-args "-v serial=0 debug=0x14e cpus=1 kt_fixed_zones=240 sheng-pmgr=2 -no_corpses offline-legacy-gop=1 disable-watchdogd=1 log=1"
+          else
+            echo "Kernel uses Apple prelinked corecrypto; no source-provider POST reseal needed."
+          fi
+          ls -lh work/kernel-probe.macho
 
       - name: Upload patched kernel
         uses: actions/upload-artifact@v4
         with:
           name: mojito-kernel-panic-probe
           retention-days: 7
-          path: |
-            work/kernel-probe.macho
-            work/kernel-probe.macho.crypto-hmac.json
+          path: work/kernel-probe.macho
