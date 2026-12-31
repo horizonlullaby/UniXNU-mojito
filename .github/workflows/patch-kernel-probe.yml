@@ -1,0 +1,63 @@
+name: Patch Y900 13 Kernel (Stage 1/2 + Panic Screen)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID containing mojito-ipados-17-m1 artifact"
+        default: "52912497544"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  patch-kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install clang/lld/llvm
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm
+
+      - name: Checkout UniXNU scripts
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 95ad78129203442c3c14c02336303adbddf8d0a3
+          path: UniXNU
+          fetch-depth: 1
+
+      - name: Fetch Mu-Silicium Font.h
+        run: |
+          mkdir -p uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
+          gh api "repos/Project-Silicium/Mu-Silicium/contents/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h" --jq .content | base64 -d \
+            > uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
+          ls -lh uefi/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h
+
+      - name: Download compiled kernel.macho from run
+        run: |
+          mkdir -p work
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n mojito-ipados-17-m1 -D work
+          ls -lh work/kernel.macho
+
+      - name: Apply entry probes (Stage 1 Blue, Stage 2 Magenta) + Panic Screen + Seal corecrypto POST
+        run: |
+          cp work/kernel.macho work/kernel-probe.macho
+          PYTHONPATH="$PWD/UniXNU/scripts" UNIXNU_UEFI="$PWD/uefi" \
+            python3 UniXNU/scripts/patch-xnu-entry-probe.py work/kernel-probe.macho --panic-screen --no-reset
+          PYTHONPATH="$PWD/UniXNU/scripts" \
+            python3 UniXNU/scripts/seal-source-crypto-kernel.py work/kernel-probe.macho \
+            --kernel-args "-v serial=0 debug=0x14e cpus=1 kt_fixed_zones=240 sheng-pmgr=2 -no_corpses offline-legacy-gop=1 disable-watchdogd=1 log=1"
+          ls -lh work/kernel-probe.macho work/kernel-probe.macho.crypto-hmac.json
+          cat work/kernel-probe.macho.crypto-hmac.json
+
+      - name: Upload patched kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: mojito-kernel-panic-probe
+          retention-days: 7
+          path: |
+            work/kernel-probe.macho
+            work/kernel-probe.macho.crypto-hmac.json
