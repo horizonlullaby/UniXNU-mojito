@@ -167,7 +167,9 @@ def main():
         work = Path(td)
         os_mount = work / 'os-mount'
         seed_mount = work / 'seed-mount'
-        raw = work / 'seed.raw'
+        # hdiutil appends .cdr when the requested path has no .cdr suffix; name it
+        # so from the start, then attach exactly this file.
+        raw = work / 'seed.cdr'
         attached_seed = False
         try:
             attach(os_image, os_mount, owners='on', readonly=True)
