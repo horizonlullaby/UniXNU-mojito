@@ -84,6 +84,16 @@ jobs:
           ./unixnu ipsw fetch -D ../device > /tmp/s3.log 2>&1 || { tail -40 /tmp/s3.log; exit 1; }
           tail -20 /tmp/s3.log
 
+      - name: Bundle IPSW trust caches
+        working-directory: UniXNU
+        run: |
+          IPSW="$PWD/out/ipsw/21H461"
+          ls -l "$IPSW" | head -30
+          python3 scripts/bundle-ipsw-trust.py "$PWD/out/mojito-trust.bin" \
+            "$IPSW/044-76040-038.dmg.trustcache" "$IPSW/044-76034-038.dmg.trustcache"
+          shasum -a 256 "$PWD/out/mojito-trust.bin"
+          test "$(shasum -a 256 "$PWD/out/mojito-trust.bin" | cut -d' ' -f1)" = "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7"
+
       - name: Assemble build tree
         working-directory: UniXNU
         run: |
@@ -145,7 +155,7 @@ jobs:
         working-directory: UniXNU
         run: |
           ./unixnu build package -D ../device > /tmp/s6.log 2>&1 || { tail -50 /tmp/s6.log; exit 1; }
-          ./unixnu build payload -D ../device > /tmp/s8.log 2>&1 || { tail -50 /tmp/s8.log; exit 1; }
+          ./unixnu build payload -D ../device --trust-cache "$PWD/out/mojito-trust.bin" > /tmp/s8.log 2>&1 || { tail -50 /tmp/s8.log; exit 1; }
           tail -20 /tmp/s8.log
 
       - name: Collect artifacts
