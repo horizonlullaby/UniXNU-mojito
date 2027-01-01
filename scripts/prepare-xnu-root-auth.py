@@ -44,17 +44,17 @@ PATCHED = 'if (0) panic("rootvp not authenticated after mounting");'
 LOCKPANIC = 'panic("Taking non-sleepable RW lock with preemption enabled");'
 LOCKPAT = 'if (0) panic("Taking non-sleepable RW lock with preemption enabled");'
 
-# Opt-in diagnostic beacon (package/M2AliveProbe.c): just before load_init_program
-# attempts /sbin/launchd, m2-alive-panic=<seconds> arms a kernel thread that
-# sleeps that long and then panics "M2 ALIVE: launchd started after Ns". The
-# panic screen proves that the kernel mounts and the launchd entry were reached
-# even when the GOP console patch has no visible output yet.
-LAUNCHD_EXEC_ANCHOR = '\t\t\terror = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/sbin/launchd", init_envp);'
-LAUNCHD_ARM_CODE = (
-    "\t\t\t{\n"
-    "\t\t\t\textern void m2_alive_probe_arm(void);\n"
-    "\t\t\t\tm2_alive_probe_arm();\n"
-    "\t\t\t}\n"
+# Opt-in diagnostic beacon (package/M2AliveProbe.c): after the Data mount succeeds
+# in load_init_program (always executed before any launchd attempt), the
+# m2-alive-panic=<seconds> boot argument arms a kernel thread that sleeps that
+# long and then panics "M2 ALIVE: launchd started after Ns". Arming at the
+# launchdsuffix branch would be skipped in the normal init_programs[] fallback.
+DATA_MOUNT_ANCHOR = '\tif (data_error) panic("offline scratch Data mount failed: %d", data_error);'
+ALIVE_ARM_CODE = (
+    "\n\t{\n"
+    "\t\textern void m2_alive_probe_arm(void);\n"
+    "\t\tm2_alive_probe_arm();\n"
+    "\t}\n"
 )
 
 def main() -> int:
@@ -94,12 +94,12 @@ def main() -> int:
         text = path.read_text()
         if "m2_alive_probe_arm" in text:
             continue
-        if LAUNCHD_EXEC_ANCHOR not in text:
-            print(f"  !! {path}: launchd exec anchor not found", file=sys.stderr)
+        if DATA_MOUNT_ANCHOR not in text:
+            print(f"  !! {path}: Data mount anchor not found", file=sys.stderr)
             continue
-        path.write_text(text.replace(LAUNCHD_EXEC_ANCHOR, LAUNCHD_ARM_CODE + LAUNCHD_EXEC_ANCHOR, 1))
+        path.write_text(text.replace(DATA_MOUNT_ANCHOR, DATA_MOUNT_ANCHOR + ALIVE_ARM_CODE, 1))
         patched += 1
-        print(f"  {path}: liveness probe armed before /sbin/launchd exec")
+        print(f"  {path}: liveness probe armed after the Data mount")
 
     for name in ("bsd_init.o", "kern_exec.o"):
         for obj in pathlib.Path(args.root).rglob(name):
