@@ -35,6 +35,7 @@ void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreE
 IOService *native_keyevents_allocate(void);
 unsigned native_legacy_fb_cache_mode(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
+void mojito_touch_probe(void) __attribute__((weak_import));
 
 // The generic GOP provider weak-links these board-specific GPU/display BPU
 // hooks. Mojito has no Adreno or vendor DPU backend in this build, so give the
@@ -609,6 +610,7 @@ extern "C" void native_legacy_display_late_probe(void) {
                 OSSafeReleaseNULL(dtParent);
                 report("MOJITO_DISPLAY READY display=%p stage=%u\n",
                        (void *)display, stage);
+                if (&mojito_touch_probe) mojito_touch_probe();
                 displaySummaryAndHold(true);
                 return;
             }

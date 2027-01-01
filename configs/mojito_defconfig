@@ -33,6 +33,8 @@ CONFIG_XNU_NATIVE_RAM_BLOCK=y
 # M1 uses UEFI GOP framebuffer; Adreno 830 NativeMetal joins in M2.
 # CONFIG_XNU_NATIVE_ADRENO is not set
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+# M4 input: QcomGeniSpi + NT36536 point protocol + ShengHidInput are staged
+# into libNativeLegacyDisplay.late.a by build-gop-legacy-display.py.
 CONFIG_XNU_EARLY_BOOT_PROGRESS=y
 
 CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/sheng-ufs/libShengUfs.a"
