@@ -129,7 +129,8 @@ def skip_setup_prefs(root):
                dict(LockdownActivationIndicatesCloudConfigurationAvailable=False))
     merge_pref(root, 'mobile', 'com.apple.springboard', dict(
         BKNoWatchdogs=True, FBLaunchWatchdogExceptions={'com.apple.purplebuddy': 100.0},
-        MCForceShowCloudConfigurationUI=False))
+        MCForceShowCloudConfigurationUI=False,
+        SBDisableAutoDim=True, SBDisableIdleSleep=True, SBDontDimOrLockOnAC=True))
     merge_pref(root, 'mobile', 'com.apple.migration', dict(
         LastSystemVersion=BUILD, DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=BUILD)))
 
