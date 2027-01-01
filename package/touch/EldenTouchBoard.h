@@ -31,7 +31,13 @@
 #define ELDEN_TOUCH_QUP_SIZE 0x2000u
 #define ELDEN_TOUCH_SE_BASE 0x00a90000ULL
 #define ELDEN_TOUCH_SE_SIZE 0x4000u
-#define ELDEN_TOUCH_TLMM_BASE 0x0f000000ULL
+/* The FDT node is pinctrl@f000000 with reg 0xf000000..0xf202000, but the
+ * TLMM pin registers begin at REG_BASE 0x100000 inside that window:
+ * 0x0f100000 + 0x1000*gpio. This is the same register base used by the
+ * working SM8750P Elden driver; using the node window start here makes every
+ * pin read/write drift into unrelated registers (and explains the earlier
+ * GPIO162 read SError and the SPI pin-check -5 failure). */
+#define ELDEN_TOUCH_TLMM_BASE 0x0f100000ULL
 #define ELDEN_TOUCH_GPIO_STRIDE 0x1000u
 #define ELDEN_TOUCH_SMMU_BASE 0x15000000ULL
 #define ELDEN_TOUCH_SMMU_GLOBAL_BYTES 0x2000u

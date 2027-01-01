@@ -223,7 +223,15 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  error, c.platform.stage, c.platform.spi.info.fifo_disabled,
                  c.platform.spi.info.fifo_width_bits, c.platform.spi.info.tx_fifo_depth,
                  ELDEN_TOUCH_SPI_MAX_HZ);
-    if (error) mojitoTouchStay(2, error);
+    if (error) {
+        mojitoReport("MOJITO_TOUCH plat-fail pstage=%u err=%d proto=%u status=%08x fifo=%u width=%u depth=%u pins=%08x,%08x,%08x,%08x irq=%08x\n",
+                     c.platform.stage, error, c.platform.spi.info.protocol,
+                     c.platform.spi.info.geni_status, c.platform.spi.info.fifo_disabled,
+                     c.platform.spi.info.fifo_width_bits, c.platform.spi.info.tx_fifo_depth,
+                     c.platform.pin[0], c.platform.pin[1], c.platform.pin[2], c.platform.pin[3],
+                     c.platform.irq_pin);
+        mojitoTouchStay(2, error);
+    }
     mojitoReport("MOJITO_TOUCH spi-ok\n");
     gTouchSpiOk = true;
     gTouchError = 0;
