@@ -8,6 +8,7 @@ package/LegacyDisplayProbe.cpp.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -15,6 +16,13 @@ import subprocess
 import sys
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+# The bootstrap kernel build shares this board but has legacy display off and
+# intentionally has no qualified prelink candidate yet.  The unixnu driver
+# passes the defconfig's XNU_* values to every archive builder.
+if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY', '0') != '1':
+    print('Legacy display disabled in this configuration; skipping GOP legacy archive')
+    raise SystemExit(0)
 
 if ARCH != 'arm64' or IOS_VERSION.split('.')[0] != '17':
     raise SystemExit('The legacy display ABI builder only supports arm64 iOS 17. '
