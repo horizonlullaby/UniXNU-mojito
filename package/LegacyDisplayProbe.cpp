@@ -323,7 +323,7 @@ bool native_legacy_gop_mapping_observed(IOService *display,
     PE_Video video = {};
     bool good = display == activeDisplay && mapping && videoQualified(video) &&
         width == video.v_width && height == video.v_height &&
-        mapping->getVirtualAddress() != nullptr &&
+        mapping->getVirtualAddress() != 0 &&
         mapping->getPhysicalAddress() == video.v_baseAddr &&
         mapping->getLength() >=
             (uint64_t)video.v_rowBytes * (uint64_t)video.v_height;
