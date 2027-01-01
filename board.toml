@@ -75,6 +75,7 @@ archives = [
   "build-verified-root-probe.py --component os --include-systemos",
   "build-source-root-binding.py",
   "build-sheng-platform-power.py",
+  "build-gop-legacy-display.py",
   "component:GopFramebuffer",
   "component:AppleKeyStoreState",
 ]

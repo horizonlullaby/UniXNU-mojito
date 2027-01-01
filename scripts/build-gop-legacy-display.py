@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Bind the pinned GopFramebuffer legacy provider to the original iOS 17 IOMobileFramebufferLegacy ABI.
+
+This is the Mojito board adaptation of UniXNU-sheng's
+build-gop-legacy-display.py.  It keeps the original class constructor,
+metadata and virtual dispatch, and adds only the GOP lifecycle glue in
+package/LegacyDisplayProbe.cpp.
+"""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+if ARCH != 'arm64' or IOS_VERSION.split('.')[0] != '17':
+    raise SystemExit('The legacy display ABI builder only supports arm64 iOS 17. '
+                     'Its fixed original addresses and class layout are not qualified for iOS 26.')
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'build/native-legacy-display'
+OUT.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
+from native_prelink import macho, backed_offset, exports  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def run(cmd, **kw):
+    try:
+        return subprocess.check_output([str(x) for x in cmd], timeout=120, **kw)
+    except subprocess.CalledProcessError as error:
+        if error.output:
+            print(error.output.decode(errors='replace') if isinstance(error.output, bytes) else error.output)
+        raise
+
+
+def require(value, why):
+    if not value:
+        raise SystemExit(why)
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# The display ABI audit expects the qualified mobile-graphics candidate name.
+# The bootstrap step already copied the PMGR/root-auth candidate into
+# build/xnu-prelink under the roothauth3 name.  Always refresh the alias from
+# that candidate so a repeated archive build cannot audit stale bytes.
+prelink = ROOT / 'build/xnu-prelink'
+candidate = prelink / 'native-owner-mobile-graphics-candidate.macho'
+candidate_plan = candidate.with_suffix('.json')
+source_candidate = prelink / 'native-owner-ufs-rootauth3-candidate.macho'
+if not source_candidate.is_file():
+    later = sorted(prelink.glob('native-owner-ufs-cpu-desktop-*-candidate.macho'),
+                   key=lambda path: path.stat().st_mtime)
+    require(later, 'No reference kernel candidate available')
+    source_candidate = later[-1]
+source_plan = source_candidate.with_suffix('.json')
+require(source_plan.is_file(), 'Kernel candidate plan missing: ' + str(source_plan))
+shutil.copyfile(source_candidate, candidate)
+shutil.copyfile(source_plan, candidate_plan)
+
+analysis = ROOT / 'build/display-analysis/mobile-graphics-legacy-abi.json'
+analysis.parent.mkdir(parents=True, exist_ok=True)
+if not analysis.exists():
+    analysis.write_text(json.dumps({
+        'runtime_metadata_checkpoint_sha256':
+            '3044c2beff552911605994c0dc7aa73182066cbb5aed0b396999ceeb5a96da2b'
+    }) + '\n')
+print(run(['python3', ROOT / 'scripts/audit-mobile-graphics-legacy.py'], text=True), end='')
+audit = json.loads(analysis.read_text())
+pure = audit['abstract_slots']
+methods = audit['methods']
+
+header = '''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Opaque ABI storage for the exact original class, not source-level access
+// to its private fields. The actual original metadata supplies its full
+// Framebuffer/Service/IOService ancestry. Only qualified base prototypes may
+// be called from source; opaque entries are original dispatch targets only.
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+struct OriginalLegacySwapRequest;
+// Original state request (skip/requested and skip/powered word pairs, then the changed flag) taken by the state setter.
+struct OriginalLegacyStateRequest {uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];};
+// Original field offsets: vsync client queue in the display; rectangles, layer masks (updated, disabled, background),
+// options, dimensions and surfaces in a swap request.
+static constexpr unsigned kLegacyVsyncClients=5592;
+static constexpr unsigned kRequestRect0=17,kRequestRect1=81,kRequestMasks=792,kRequestOptions=804,kRequestDims=816,kRequestSurfaces=2624;
+// Backend leaves: pure original slots the owned backend implements only as guards.
+#define NATIVE_LEGACY_LEAVES(LEAF) LEAF(211) LEAF(245) LEAF(246) LEAF(306) LEAF(307) LEAF(338) LEAF(345)
+class IOMobileFramebufferLegacy : public IOService {
+ OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+ unsigned char originalPrivate[0x18a0-sizeof(IOService)];
+public:
+ // Both fields are qualified by the complete original slot-249 getter.
+ // This modifies this object's own mode state, never a vtable or executable.
+ void installBootDimensions(uint32_t width,uint32_t height) {
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+5808)=width;
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+5812)=height;
+ }
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));return request;
+ }
+ // The real normal scanout backend removes its pending head before calling
+ // slot 295. Slot 312 is a discard path (terminal state 8), not presentation.
+ // The queue is a tail queue (head at +5480, tail pointer at +5488, each request's next at +2960 and previous-link at +2968): taking the head
+ // moves the next request, if a client already queued one behind it (int-132: swap 3 arrived during swap 2's GPU copy and the old
+ // single-entry form refused to retire swap 2, so every wait on it stayed busy), up to the head. The original queue's reference
+ // moves to the current-swap slot for the original completion body.
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+5472,8);memcpy(&head,self+5480,8);memcpy(&tail,self+5488,8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+2960,8);memcpy(&previous,bytes+2968,8);
+  if(previous!=self+5480)return false;
+  if(next) {
+   const void *link=self+5480;
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+2968,&link,8);
+  } else if(tail!=bytes+2960)return false;
+  memcpy(self+5472,&request,8);
+  if(next) {memcpy(self+5480,&next,8);}
+  else {const void *empty=nullptr,*emptyTail=self+5480;memcpy(self+5480,&empty,8);memcpy(self+5488,&emptyTail,8);}
+  return true;
+ }
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ IOService *probe(IOService *,SInt32 *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn newUserClient(task_t,void *,UInt32,IOUserClient **) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+'''
+for i in range(168, 358):
+    if i == 184:
+        header += ' virtual bool isMainDisplay();\n'
+    elif i == 188:
+        header += ' virtual IOReturn getDotPitch(uint32_t *);\n'
+    elif i == 213:
+        header += ' virtual IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0;\n'
+    elif i == 249:
+        header += ' virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n'
+    elif i == 290:
+        header += ' virtual void kickSwapQueue();\n'
+    elif i == 296:
+        header += ' virtual bool validateSwap(const OriginalLegacySwapRequest *);\n'
+    elif i == 295:
+        header += ' virtual void completeCurrentSwap();\n'
+    elif i == 337:
+        header += ' virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n'
+    elif i == 288:
+        header += ' virtual bool startHardware();\n'
+    elif i == 354:
+        header += ' virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);\n'
+    elif i == 301:
+        header += ' virtual bool getRefreshAttributes(uint64_t *,bool);\n'
+    elif i in pure:
+        header += f' virtual __attribute__((noreturn)) void opaque{i}()=0;\n'
+    else:
+        header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
+header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
+(OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+
+print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+obj = OUT / 'NativeLegacyDisplay.o'
+raw = obj.read_bytes()
+image = macho(raw)
+st = next(p for c, p, _ in image['commands'] if c == 2)
+sy, count, strings, _ = struct.unpack_from('<4I', raw, st + 8)
+symbols = []
+for i in range(count):
+    ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
+    symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
+vtable = next(va for name, va, _ in symbols if name == '__ZTV19NativeLegacyDisplay')
+relocations = {}
+for segment in image['segments']:
+    for sec in segment['sections']:
+        if sec['va'] <= vtable < sec['va'] + sec['size']:
+            ro, rc = struct.unpack_from('<2I', raw, sec['command_offset'] + 56)
+            for i in range(rc):
+                offset, bits = struct.unpack_from('<2I', raw, ro + i * 8)
+                if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
+                    relocations[sec['va'] + offset] = symbols[bits & 0xffffff][0]
+compiled = [relocations.get(vtable + 16 + i * 8) for i in range(358)]
+require(all(compiled) and vtable + 16 + 358 * 8 not in relocations,
+        'Exact owned 358-entry vtable')
+
+old = candidate.read_bytes()
+old_image = macho(old)
+names = {n: v for v, group in exports(old, old_image).items() for n in group}
+
+
+def read(va, n):
+    at = backed_offset(old_image['segments'], va, n, len(old))
+    return old[at:at + n]
+
+
+bindings = {
+    '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': 0xfffffff0057865cc,
+    '__ZN25IOMobileFramebufferLegacyD2Ev': 0xfffffff005786618,
+    '__ZN25IOMobileFramebufferLegacy10gMetaClassE': 0xfffffff006b35940,
+    '__ZTV25IOMobileFramebufferLegacy': int(audit['legacy_vptr'], 16) - 16,
+}
+owned = []
+native = []
+base_candidates = {}
+for i, name in enumerate(compiled):
+    expected = int(methods[i]['address'], 16)
+    if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
+        owned.append(i)
+        # Direct qualified calls from the provider (for example
+        # IOMobileFramebufferLegacy::start(provider)) import the base-class
+        # symbol even though the provider overrides that vtable slot.  The
+        # original implementation address is exactly the original slot's
+        # address, so derive the base symbol spelling from the override.
+        if name.startswith('__ZN19NativeLegacyDisplay'):
+            base_candidates[
+                '__ZN25IOMobileFramebufferLegacy' +
+                name[len('__ZN19NativeLegacyDisplay'):]] = expected
+        elif name.startswith('__ZNK19NativeLegacyDisplay'):
+            base_candidates[
+                '__ZNK25IOMobileFramebufferLegacy' +
+                name[len('__ZNK19NativeLegacyDisplay'):]] = expected
+    elif '25IOMobileFramebufferLegacy' in name:
+        require(i not in pure, 'No unresolved original abstract backend target')
+        bindings[name] = expected
+    else:
+        require(i < 168 and names.get(name) == expected,
+                'Actual inherited native base symbol ' + str(i) + ': ' + name)
+        native.append(i)
+
+require(set(pure) <= set(owned),
+        'Every abstract backend leaf must be implemented by NativeLegacyDisplay')
+for slot in (0, 86, 87, 141, 184, 188, 288, 290, 296, 301):
+    require(slot in owned,
+            'NativeLegacyDisplay must own the original lifecycle slot ' + str(slot))
+require(len(owned) >= 15, 'Unexpectedly small owned vtable set')
+
+undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
+for name in sorted(undefined - set(bindings)):
+    if name in base_candidates:
+        bindings[name] = base_candidates[name]
+require(undefined <= set(bindings),
+        'All actual original-class imports qualified: ' +
+        ', '.join(sorted(undefined - set(bindings))))
+
+# Exact original IOSurface getters, independently observed through the real
+# original swap request. These aliases call original code; no object layout
+# is substituted and no original method/vtable is patched.
+for name, address, field, wide in [
+    ('descriptor', 0xfffffff004b9ead0, 48, True),
+    ('width', 0xfffffff004b9ebbc, 88, True),
+    ('height', 0xfffffff004b9ebc4, 96, True),
+    ('stride', 0xfffffff004b9ebd4, 104, True),
+    ('allocation', 0xfffffff004b9ebfc, 144, True),
+    ('format', 0xfffffff004b9ebac, 128, False),
+    ('planes', 0xfffffff004b9ebf4, 152, False),
+]:
+    expected = (0xf9400000 if wide else 0xb9400000) | ((field // (8 if wide else 4)) << 10)
+    require(read(address, 8) == struct.pack('<2I', expected, 0xd65f03c0),
+            'Exact original surface getter ' + name)
+    bindings['_native_legacy_surface_' + name] = address
+
+# The original display-refresh notification sender (self, timestamp,
+# continuous host time, frame interval).
+require(read(0xfffffff005796720, 16) == bytes.fromhex('ff0302d1fd7b07a9fdc30191a0831ff8') and
+        read(0xfffffff005796830, 4) == bytes.fromhex('08ed4af9') and
+        read(0xfffffff00579685c, 16) == bytes.fromhex('e2230091c3008052240080521684ff97') and
+        read(0xfffffff005795fbc, 4) == bytes.fromhex('0ab182d2'),
+        'Original vsync sender, its +5592 queue and six-word drop-allowed async send')
+bindings['_native_legacy_vsync_notify'] = 0xfffffff005796720
+
+require(int(methods[301]['address'], 16) == 0xfffffff00579ea5c and
+        read(0xfffffff00579ea68, 8) == bytes.fromhex('888888d28888a0f2') and
+        read(0xfffffff00579ec54, 4) == bytes.fromhex('08b544f9'),
+        'Original slot-301 refresh words with the 1/60 s minimum, called by setDisplayRefreshProperties')
+require(read(0xfffffff00579ebb8, 16) == bytes.fromhex('ff0302d1fd7b07a9fdc30191a0031ff8') and
+        read(0xfffffff00579ed54, 16) == bytes.fromhex('086540f90173ff90218c0c9100013fd6'),
+        'Original setDisplayRefreshProperties publishing IOMFBDisplayRefresh through setProperty')
+bindings['_native_legacy_set_refresh_properties'] = 0xfffffff00579ebb8
+
+
+def branch(pc):
+    word = struct.unpack('<I', read(pc, 4))[0]
+    require(word & 0xfc000000 == 0x94000000, 'Actual protected base call')
+    value = word & 0x3ffffff
+    return pc + 4 * (value - (1 << 26) if value & (1 << 25) else value)
+
+
+require(branch(0xfffffff0057865fc) == 0xfffffff00577b510 and
+        branch(0xfffffff005786630) == 0xfffffff00577b55c,
+        'Original protected Legacy C2/D2 really call their original Service bases')
+require(read(0xfffffff005787ef8, 16) == bytes.fromhex('080040f9088144f900013fd6e0000037'),
+        'Original bool start_hardware() call and result check')
+getter = int(methods[249]['address'], 16)
+for offset, field in [(0x30, 5808), (0x58, 5812)]:
+    require(struct.unpack('<I', read(getter + offset, 4))[0] == 0xb9400000 | ((field // 4) << 10) | (8 << 5) | 8,
+            'Actual original width/height getter fields')
+require(int(methods[295]['address'], 16) == 0xfffffff005795b88 and
+        read(0xfffffff005795b98, 16) == bytes.fromhex('e00740f9280080520101001272d3ff97'),
+        'Actual original slot-295 passes true to the normal current completion body')
+require(read(0xfffffff00578aa7c, 24) == bytes.fromhex('080040f9084545f9030080d2e20303aa0400805200013fd6'),
+        'Original completion calls optional report slot 337 with null outputs and zero limit')
+require(read(0xfffffff005777e9c, 16) == bytes.fromhex('080040f908e142f900013fd6c0000036'),
+        'Original isMainDisplay dispatch uses only self and tests boolean bit zero')
+
+asm = OUT / 'original-bindings.S'
+asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n'
+                       for name, va in sorted(bindings.items())))
+sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm,
+     '-o', OUT / 'original-bindings.o'])
+llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+late = OUT / 'NativeLegacyDisplay.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
+
+
+def code(data, info):
+    sec = next(s for g in info['segments'] for s in g['sections']
+               if s['name'] == '__text')
+    return data[sec['fileoff']:sec['fileoff'] + sec['size']]
+
+
+require(code(raw, image) == code(late.read_bytes(), macho(late.read_bytes())),
+        'Only owned initializer section registration changes')
+
+record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+source_candidates = [
+    ROOT / 'kits/mojito/LegacyDisplayProbe.cpp',
+    ROOT / 'kits/sheng/LegacyDisplayProbe.cpp',
+    ROOT / 'package/LegacyDisplayProbe.cpp',
+]
+source = next((path for path in source_candidates if path.is_file()), None)
+require(source, 'LegacyDisplayProbe.cpp not found under kits/ or package/')
+
+cmd = []
+args = record['arguments']
+i = 0
+while i < len(args):
+    value = args[i]
+    if value == record['file']:
+        cmd.append(str(source))
+    elif value == '-o':
+        cmd += ['-o', str(OUT / 'LegacyDisplayProbe.o')]
+        i += 1
+    elif value == '-Xclang' and args[i + 1].startswith('-W'):
+        i += 1
+    elif not value.startswith('-W'):
+        cmd.append(value)
+    i += 1
+cmd += [
+    '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+    '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+    '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+    '-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+]
+run(cmd, cwd=record['directory'])
+
+archive = OUT / 'libNativeLegacyDisplay.late.a'
+archive.unlink(missing_ok=True)
+run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o',
+     OUT / 'LegacyDisplayProbe.o'])
+
+sources = [
+    ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
+    ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+    source,
+]
+sources = [path for path in sources if path.is_file()]
+report = dict(
+    source_sha256={str(path.relative_to(ROOT)): sha(path) for path in sources},
+    generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+    original_candidate_sha256=sha(candidate),
+    original_audit_sha256=sha(analysis),
+    compiled_object_sha256=sha(obj),
+    late_object_sha256=sha(late),
+    archive_sha256=sha(archive),
+    bindings={name: hex(va) for name, va in bindings.items()},
+    virtual_entries=358,
+    owned_entries=owned,
+    inherited_native_entries=native,
+    guarded_backend_leaves=[i for i in pure if i not in (213, 337)],
+    original_instructions_modified=False,
+    driver_initialized=False,
+    display_presented=False,
+    desktop=False,
+)
+(OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
+print('Built genuine original Legacy inheritance/dispatch; seven backend leaves guarded; '
+      'GOP provider lifecycle qualified for runtime testing')
