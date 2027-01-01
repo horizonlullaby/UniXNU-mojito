@@ -57,6 +57,7 @@ def compile_command(record, source, obj):
             command.append(arg)
         i += 1
     command += ['-I', str(ROOT / '.cache/xnu-work/osfmk'),
+                '-I', str(ROOT / '.cache/xnu-work/iokit'),
                 '-I', str(ROOT / 'kits/VerifiedRoot/include'),
                 '-Wno-unused-parameter']
     return command
@@ -65,6 +66,7 @@ def compile_command(record, source, obj):
 jobs = [
     ('SourceRootBinding.cpp', cpp_record),
     ('PaganiOverlayStubs.cpp', cpp_record),
+    ('M2AliveProbe.c', c_record),
 ]
 objects = []
 report_sources = []
@@ -92,4 +94,4 @@ subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects]],
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'link_variable': 'XNU_EXTRA_LD_ARCHIVES',
 }, indent=2) + '\n')
-print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o ->', archive)
+print('PASS: SourceRootBinding.o + PaganiOverlayStubs.o + M2AliveProbe.o ->', archive)

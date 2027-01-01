@@ -30,3 +30,5 @@ phone-shutdown-progress.patch
 phone-bootstrap-tables.patch
 phone-compressor-thrashing.patch
 phone-vm-page-limits.patch
+mojito-gop-console.patch
+mojito-owner-startup-log.patch

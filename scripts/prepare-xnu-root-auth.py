@@ -44,6 +44,19 @@ PATCHED = 'if (0) panic("rootvp not authenticated after mounting");'
 LOCKPANIC = 'panic("Taking non-sleepable RW lock with preemption enabled");'
 LOCKPAT = 'if (0) panic("Taking non-sleepable RW lock with preemption enabled");'
 
+# Opt-in diagnostic beacon (package/M2AliveProbe.c): just before load_init_program
+# attempts /sbin/launchd, m2-alive-panic=<seconds> arms a kernel thread that
+# sleeps that long and then panics "M2 ALIVE: launchd started after Ns". The
+# panic screen proves that the kernel mounts and the launchd entry were reached
+# even when the GOP console patch has no visible output yet.
+LAUNCHD_EXEC_ANCHOR = '\t\t\terror = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/sbin/launchd", init_envp);'
+LAUNCHD_ARM_CODE = (
+    "\t\t\t{\n"
+    "\t\t\t\textern void m2_alive_probe_arm(void);\n"
+    "\t\t\t\tm2_alive_probe_arm();\n"
+    "\t\t\t}\n"
+)
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("root", help="build output directory holding the fetched tree")
@@ -74,6 +87,25 @@ def main() -> int:
         path.write_text(text.replace(LOCKPANIC, LOCKPAT, 1))
         patched += 1
         print(f"  {path}: non-sleepable RW lock assertion no longer fatal")
+
+    for path in pathlib.Path(args.root).rglob("kern_exec.c"):
+        if "xnu" not in str(path):
+            continue
+        text = path.read_text()
+        if "m2_alive_probe_arm" in text:
+            continue
+        if LAUNCHD_EXEC_ANCHOR not in text:
+            print(f"  !! {path}: launchd exec anchor not found", file=sys.stderr)
+            continue
+        path.write_text(text.replace(LAUNCHD_EXEC_ANCHOR, LAUNCHD_ARM_CODE + LAUNCHD_EXEC_ANCHOR, 1))
+        patched += 1
+        print(f"  {path}: liveness probe armed before /sbin/launchd exec")
+
+    for name in ("bsd_init.o", "kern_exec.o"):
+        for obj in pathlib.Path(args.root).rglob(name):
+            if "xnu" in str(obj):
+                obj.unlink()
+                print(f"  {obj}: removed for rebuild")
 
     if not patched:
         print("  !! nothing patched", file=sys.stderr)
