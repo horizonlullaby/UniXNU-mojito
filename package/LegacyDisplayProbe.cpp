@@ -103,11 +103,12 @@ static bool publishOrMatchWord(IORegistryEntry *entry, const char *key,
 
 static bool videoQualified(PE_Video &video) {
     int status = PE_current_console(&video);
-    report("MOJITO_DISPLAY video status=%d base=%llx width=%llu height=%llu stride=%llu depth=%llu rotate=%u\n",
+    report("MOJITO_DISPLAY video status=%d base=%llx width=%llu height=%llu stride=%llu depth=%llu rotate=%u display=%llu offset=%llu length=%llu\n",
            status, (unsigned long long)video.v_baseAddr,
            (unsigned long long)video.v_width, (unsigned long long)video.v_height,
            (unsigned long long)video.v_rowBytes, (unsigned long long)video.v_depth,
-           (unsigned)video.v_rotate);
+           (unsigned)video.v_rotate, (unsigned long long)video.v_display,
+           (unsigned long long)video.v_offset, (unsigned long long)video.v_length);
     return status == 0 && video.v_baseAddr != 0 && video.v_width != 0 &&
            video.v_height != 0 && video.v_depth == 32 && video.v_rotate == 0 &&
            video.v_width <= 16384 && video.v_height <= 16384 &&
@@ -194,7 +195,18 @@ extern "C" void native_legacy_display_probe(void) {
 
 extern "C" void native_legacy_display_late_probe(void) {
     IOService *display = pendingLegacyDisplay;
-    if (!display) return;
+    if (!display) {
+        unsigned legacyRegister = 0;
+        if (stage == 0 &&
+            PE_parse_boot_argn("offline-legacy-register", &legacyRegister,
+                               sizeof(legacyRegister)) &&
+            legacyRegister) {
+            report("MOJITO_DISPLAY early probe did not run; retrying at late probe\n");
+            native_legacy_display_probe();
+        }
+        display = pendingLegacyDisplay;
+        if (!display) return;
+    }
     PE_Video video = {};
     bool videoOK = videoQualified(video);
     report("MOJITO_DISPLAY late probe display=%p stage=%u video=%u\n",
