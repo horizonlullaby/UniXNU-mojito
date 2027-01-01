@@ -25,7 +25,7 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/source-root-binding/libSourceRootBinding.a {tree}/build/apple-key-store-state/libAppleKeyStoreState.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/source-root-binding/libSourceRootBinding.a {tree}/build/native-legacy-display/libAppleKeyStoreStateMojito.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
 CONFIG_XNU_SHENG_PMGR=y
@@ -36,7 +36,7 @@ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_EARLY_BOOT_PROGRESS=y
 
 CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/sheng-ufs/libShengUfs.a"
-CONFIG_XNU_NATIVE_AES_ARCHIVE="{tree}/build/software-aes/libSoftwareAES.a"
+CONFIG_XNU_NATIVE_AES_ARCHIVE="{tree}/build/native-legacy-display/libSoftwareAESMojito.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block/libNativeVirtioBlock.a"
 CONFIG_XNU_NATIVE_RAM_BLOCK_ARCHIVE="{tree}/build/ram-block/libRamBlock.a"
 CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a"

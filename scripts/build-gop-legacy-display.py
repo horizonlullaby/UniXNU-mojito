@@ -421,6 +421,30 @@ late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
+# The SoftwareAES and AppleKeyStoreState component archives carry the
+# compiler's local C++ static initializer. Stage copies with the initializer
+# globalized (and removed from __mod_init_func), so the board probe can call
+# preModLoad -> static_init -> postModLoad explicitly, matching the sheng
+# SoftwareAesProbe and KeyStoreProbe lifecycle.
+aes_obj = ROOT / 'build/software-aes/NativeAES.o'
+aes_bindings = ROOT / 'build/software-aes/original-bindings.o'
+ks_obj = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
+require(aes_obj.is_file(), 'NativeAES.o missing; build component:SoftwareAES first')
+require(aes_bindings.is_file(), 'SoftwareAES original-bindings.o missing')
+require(ks_obj.is_file(), 'NativeKeyStoreEvents.o missing; build component:AppleKeyStoreState first')
+aes_late = OUT / 'NativeAES.late.o'
+ks_late = OUT / 'NativeKeyStoreEvents.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp', aes_obj, aes_late])
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp', ks_obj, ks_late])
+aes_archive = OUT / 'libSoftwareAESMojito.a'
+aes_archive.unlink(missing_ok=True)
+run(['xcrun', 'ar', 'rcs', aes_archive, aes_late, aes_bindings])
+ks_archive = OUT / 'libAppleKeyStoreStateMojito.a'
+ks_archive.unlink(missing_ok=True)
+run(['xcrun', 'ar', 'rcs', ks_archive, ks_late])
+
 
 def code(data, info):
     sec = next(s for g in info['segments'] for s in g['sections']
@@ -471,6 +495,8 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o',
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+    ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     OUT / 'CopyPairs.h',
     source,
 ]
