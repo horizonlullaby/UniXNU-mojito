@@ -51,6 +51,12 @@ bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
 void sheng_display_standby_notify(bool) {}
 void sheng_display_standby_wait_awake(void) {}
 void native_adreno_scanout_released(void) {}
+
+// NativeLegacyDisplay.cpp defines NATIVE_GPU_TRACE_OPTIONAL and weak-links
+// these two GPU tracer hooks. The kernel linker still rejects an unresolved
+// weak import, so provide deterministic disabled implementations.
+int native_gpu_trace_enabled(void) { return 0; }
+void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 }
 
 static IOService *activeDisplay;
