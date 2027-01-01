@@ -257,10 +257,10 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     bool firstPoint = false;
 
     for (;;) {
-        gTouchPoll++;
+        gTouchPoll = gTouchPoll + 1u;
         const unsigned gpio = touchRead(&c, EldenTouchIrq, 4) & 1u;
         if (gpio != lastGpio) {
-            if (gpio == 0u) gTouchIrq++;
+            if (gpio == 0u) gTouchIrq = gTouchIrq + 1u;
             lastGpio = gpio;
         }
         gTouchGpio = (int)gpio;
@@ -294,7 +294,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                              frame.count, p.id, p.raw_x, p.raw_y, p.x, p.y);
             }
             if (frame.count) {
-                gTouchPts++;
+                gTouchPts = gTouchPts + 1u;
                 gTouchX = frame.contacts[0].x;
                 gTouchY = frame.contacts[0].y;
             }
