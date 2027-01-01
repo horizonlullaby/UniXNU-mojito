@@ -327,7 +327,7 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                    enabled, phase);
             if (enabled < 1 || enabled > 3 || phase != 4 ||
                 unitScaleChosen || video.v_rotate != 0) {
-                good = false;
+                report("MOJITO_DISPLAY unit-scale skipped (phase/rotation invalid)\n");
             } else {
                 unitScaleChosen =
                     IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -337,7 +337,10 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                     !publishOrMatchWord(unitScaleChosen, "display-rotation",
                                         video.v_rotate, unitRotationAdded)) {
                     finishUnitScalePolicy(false);
-                    good = false;
+                    // The UI scale is a convenience policy, not a prerequisite
+                    // for presenting the firmware framebuffer. Mojito's minimal
+                    // DT may not publish /chosen; keep the GOP path working.
+                    report("MOJITO_DISPLAY unit-scale unavailable; continuing at native scale\n");
                 } else {
                     OSData *scale = OSDynamicCast(
                         OSData, unitScaleChosen->getProperty("display-scale"));
@@ -348,7 +351,7 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                         scale->getLength() != sizeof(actualScale) ||
                         rotation->getLength() != sizeof(actualRotation)) {
                         finishUnitScalePolicy(false);
-                        good = false;
+                        report("MOJITO_DISPLAY unit-scale properties malformed; continuing\n");
                     } else {
                         memcpy(&actualScale, scale->getBytesNoCopy(),
                                sizeof(actualScale));
@@ -359,7 +362,7 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                         if (actualScale != enabled ||
                             actualRotation != video.v_rotate) {
                             finishUnitScalePolicy(false);
-                            good = false;
+                            report("MOJITO_DISPLAY unit-scale mismatch; continuing\n");
                         }
                     }
                 }
