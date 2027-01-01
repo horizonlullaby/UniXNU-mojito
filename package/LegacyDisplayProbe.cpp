@@ -545,10 +545,13 @@ extern "C" void native_legacy_display_late_probe(void) {
             video.v_baseAddr,
             (uint64_t)video.v_rowBytes * (uint64_t)video.v_height
         };
+        IOOptionBits options =
+            (IOOptionBits)kIOMemoryTypePhysical64 |
+            (IOOptionBits)kIODirectionInOut |
+            ((IOOptionBits)kIOWriteCombineCache <<
+                (unsigned)kIOMemoryBufferCacheShift);
         memory = IOMemoryDescriptor::withOptions(
-            &range, 1, 0, nullptr,
-            kIOMemoryTypePhysical64 | kIODirectionInOut |
-                (kIOWriteCombineCache << kIOMemoryBufferCacheShift));
+            &range, 1, 0, nullptr, options);
     } else {
         memory = IODeviceMemory::withRange(
             video.v_baseAddr,
@@ -674,9 +677,23 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                     // Mojito's minimal ODT may not publish /chosen. Create the
                     // standard node so the original display family can read
                     // display-scale/display-rotation.
-                    unitScaleChosen =
-                        IORegistryEntry::fromPath("/chosen", gIODTPlane, true);
-                    observedChosenCreated = unitScaleChosen != nullptr;
+                    IORegistryEntry *root =
+                        IORegistryEntry::fromPath("/", gIODTPlane);
+                    if (root) {
+                        IORegistryEntry *created = new IORegistryEntry;
+                        if (created && created->init()) {
+                            created->setName("chosen", gIODTPlane);
+                            if (created->attachToParent(root, gIODTPlane)) {
+                                unitScaleChosen = created;
+                                observedChosenCreated = true;
+                            } else {
+                                OSSafeReleaseNULL(created);
+                            }
+                        } else {
+                            OSSafeReleaseNULL(created);
+                        }
+                        OSSafeReleaseNULL(root);
+                    }
                 }
                 if (!unitScaleChosen ||
                     !publishOrMatchWord(unitScaleChosen, "display-scale",
