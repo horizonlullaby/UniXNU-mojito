@@ -3,10 +3,11 @@
 
 Derived from UniXNU-instantnoodlep's scripts/prepare-data-seed-ci.py. Unlike
 UniXNU's make-data-seed.py this keeps the OS volume's uid/gid values on the
-new seed (attach owners=on), disables com.apple.watchdogd in the seed's
-launchd disabled database and keeps the container at 1 GiB so NativeRamBlock
-keeps every page writable in RAM (a disk above 2 GiB routes writes through the
-optional persistent store).
+new seed (attach owners=on), disables com.apple.watchdogd plus the two
+wallpaper poster extensions that abort-loop without a Metal/GPU backend in the
+seed's launchd disabled database, and keeps the container at 1 GiB so
+NativeRamBlock keeps every page writable in RAM (a disk above 2 GiB routes
+writes through the optional persistent store).
 
 Run as root:
   sudo python3 scripts/prepare-data-seed-mojito.py --unixnu ../UniXNU --gib 1 \
@@ -27,6 +28,14 @@ from pathlib import Path
 
 GIB = 1024 ** 3
 BUILD = '21H461'
+# These two Poster extensions ask for Metal at launch and abort-loop when the
+# board has no GPU/Metal driver; that takes the lock screen down after a few
+# seconds.  They are the same two labels sheng-lite=1 disables in other ports.
+LAUNCHD_DISABLED = (
+    'com.apple.watchdogd',
+    'com.apple.NanoUniverse.AegirProxyApp.AegirPoster',
+    'com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster',
+)
 PREF_VALUES = dict(CAEnableDeepFramebuffer=False, CAEnableFramebufferCompression=False,
                    CAEnableIOSurfaceCompression=False)
 # Directories every installation Data volume carries. Owners follow the device's
@@ -128,7 +137,7 @@ def skip_setup_prefs(root):
 def watchdog_policy(root):
     launchd = root / 'db/com.apple.xpc.launchd'
     launchd.mkdir(parents=True, exist_ok=True)
-    disabled = plistlib.dumps({'com.apple.watchdogd': True}, fmt=plistlib.FMT_XML)
+    disabled = plistlib.dumps({label: True for label in LAUNCHD_DISABLED}, fmt=plistlib.FMT_XML)
     for name in ('disabled.plist', 'disabled.501.plist'):
         path = launchd / name
         path.write_bytes(disabled)
@@ -223,7 +232,7 @@ def main():
                   volume_uuid=identities.pop(), logical_bytes=logical, data_gib=args.gib,
                   os_image=str(os_image), os_image_sha256=sha256_file(os_image),
                   first_install=True, preserve_for_future_builds=True,
-                  launchd_disabled=['com.apple.watchdogd'], skip_setup=args.skip_setup)
+                  launchd_disabled=list(LAUNCHD_DISABLED), skip_setup=args.skip_setup)
     output.with_suffix(output.suffix + '.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2), flush=True)
 
