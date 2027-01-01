@@ -186,10 +186,13 @@ void native_aks_opened(void) {
 }
 
 void native_aks_call(uint32_t selector, int32_t result) {
-    uint32_t n = __atomic_add_fetch(&mojitoAksCalls, 1u, __ATOMIC_RELAXED);
-    if (n <= 8 || result != 0) {
-        report("MOJITO_AKS call=%u selector=%u result=%d\n",
-               n, selector, result);
+    __atomic_add_fetch(&mojitoAksCalls, 1u, __ATOMIC_RELAXED);
+    if (result != 0) {
+        static volatile int firstErrorLogged;
+        if (!__atomic_exchange_n(&firstErrorLogged, 1, __ATOMIC_RELAXED)) {
+            report("MOJITO_AKS first-error selector=%u result=%d\n",
+                   selector, result);
+        }
     }
 }
 
