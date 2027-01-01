@@ -28,6 +28,7 @@ extern "C" {
 #include "Platform.h"
 #include "Protocol.h"
 #include "PointReport.h"
+#include "EldenTouchBoard.h"
 }
 
 extern "C" {
