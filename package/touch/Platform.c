@@ -12,7 +12,6 @@
 #define CFG_RATE_MASK ((7u<<8)|(3u<<12)|31u)
 #define PIN_MASK (3u|(15u<<2)|(7u<<6)|(1u<<9))
 #define ACTIVE_MASK ((1u<<0)|(1u<<12))
-#define ELDEN_TOUCH_SE_FIFO_IF_DISABLE 0x2008u
 /* Same guard as the native PCIe/BT/backlight providers. Only the two shared
  * wrapper1 vote RMW operations acquire it; no lock is held over SPI/DMA. */
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
@@ -140,18 +139,12 @@ static int abandon(EldenTouchPlatform *p,int error){
     return error;
 }
 static int configure(EldenTouchPlatform *p,bool dma){
-    if(!dma&&p->spi.info.fifo_disabled) {
-        /* UEFI/Android leaves SE4 in its GPI-DMA flavour: SE_FIFO_IF_DISABLE
-         * (0x2008) is set and the RO mirror (0x64) reports it. Linux clears
-         * 0x2008 when loading the FIFO firmware; do the same before PIO. */
-        uint32_t fifo = rd(p,EldenTouchSe,ELDEN_TOUCH_SE_FIFO_IF_DISABLE);
-        wr(p,EldenTouchSe,ELDEN_TOUCH_SE_FIFO_IF_DISABLE,fifo & ~GENI_FIFO_IF_DISABLE);
-        uint32_t after = rd(p,EldenTouchSe,ELDEN_TOUCH_SE_FIFO_IF_DISABLE);
-        p->spi.info.if_disable = rd(p,EldenTouchSe,GENI_IF_DISABLE_RO);
-        p->spi.info.fifo_disabled = (p->spi.info.if_disable & GENI_FIFO_IF_DISABLE) != 0;
-        (void)after;
-        if(p->spi.info.fifo_disabled) p->spi.allow_fifo_disabled=1;
-    }
+    /* Y900's SE4 reports GENI_FIFO_IF_DISABLE in GENI_IF_DISABLE_RO, but the
+     * SE_FIFO_IF_DISABLE control at 0x2008 is TrustZone/XPU protected on this
+     * board: an EL1 read causes a Synchronous External Abort. Never touch
+     * 0x2008. Use QcomGeniSpi's intended allow_fifo_disabled fallback (the
+     * same path tested by its geni-spi host check) instead of clearing it. */
+    if(!dma&&p->spi.info.fifo_disabled) p->spi.allow_fifo_disabled=1;
     if(p->spi.info.tx_fifo_depth<4||p->spi.info.fifo_width_bits!=32)return abandon(p,GENI_ERR_NODEV);
     if((rd(p,EldenTouchSe,SE_GENI_STATUS)&ACTIVE_MASK)||
        (!dma&&rd(p,EldenTouchSe,SE_GSI_EVENT_EN))||
