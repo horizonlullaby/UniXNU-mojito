@@ -489,6 +489,10 @@ run(cmd, cwd=record['directory'])
 
 TOUCH_DIR = OUT / 'touch'
 TOUCH_DIR.mkdir(parents=True, exist_ok=True)
+TOUCH_SRC = ROOT / 'kits' / 'mojito' / 'touch'
+if not TOUCH_SRC.is_dir():
+    TOUCH_SRC = ROOT / 'package' / 'touch'
+require(TOUCH_SRC.is_dir(), 'Mojito touch source directory missing')
 
 # Touch sources use the kernel's C recipe (startup.c), while the board probe and
 # HidInputProbe use the same C++ recipe as LegacyDisplayProbe. Both recipes are
@@ -515,7 +519,7 @@ while j < len(pa):
     j += 1
 process_cmd += [
     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
-    '-I', str(TOUCH_DIR), '-I', str(ROOT / 'drivers/QcomGeniSpi'),
+    '-I', str(TOUCH_SRC), '-I', str(ROOT / 'drivers/QcomGeniSpi'),
     '-I', str(ROOT / '.cache/xnu-work/osfmk'),
 ]
 
@@ -549,7 +553,7 @@ def compile_cpp(source_path, object_path, extra=()):
 # The Y900 firmware is the vendor 253,952-byte NT36536 image pinned in the
 # working tree. Generate the C symbol on the runner; no firmware bytes are
 # fetched from the network during the build.
-firmware_path = ROOT / 'package/touch/novatek_ts_38_new_fw.bin'
+firmware_path = TOUCH_SRC / 'novatek_ts_38_new_fw.bin'
 require(firmware_path.is_file(), 'NT36536 firmware image missing')
 firmware = firmware_path.read_bytes()
 require(len(firmware) == 253952, 'Unexpected Y900 NT36536 firmware size')
@@ -564,9 +568,9 @@ with firmware_source.open('w') as output:
 
 touch_c_sources = [
     ROOT / 'drivers/QcomGeniSpi/GeniSpi.c',
-    TOUCH_DIR / 'Platform.c',
-    TOUCH_DIR / 'Protocol.c',
-    TOUCH_DIR / 'PointReport.c',
+    TOUCH_SRC / 'Platform.c',
+    TOUCH_SRC / 'Protocol.c',
+    TOUCH_SRC / 'PointReport.c',
     firmware_source,
 ]
 touch_objects = []
@@ -577,10 +581,10 @@ for source_path in touch_c_sources:
 
 touch_probe_object = TOUCH_DIR / 'MojitoTouchProbe.o'
 hid_probe_object = TOUCH_DIR / 'HidInputProbe.o'
-compile_cpp(TOUCH_DIR / 'MojitoTouchProbe.cpp', touch_probe_object,
-            ['-I', str(TOUCH_DIR), '-I', str(ROOT / 'drivers/QcomGeniSpi')])
-compile_cpp(TOUCH_DIR / 'HidInputProbe.cpp', hid_probe_object,
-            ['-I', str(TOUCH_DIR), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
+compile_cpp(TOUCH_SRC / 'MojitoTouchProbe.cpp', touch_probe_object,
+            ['-I', str(TOUCH_SRC), '-I', str(ROOT / 'drivers/QcomGeniSpi')])
+compile_cpp(TOUCH_SRC / 'HidInputProbe.cpp', hid_probe_object,
+            ['-I', str(TOUCH_SRC), '-I', str(ROOT / '.cache/xnu-work/osfmk')])
 
 # ShengHidInput is the already-qualified iPadOS 17 IOHIDDevice source. Its
 # component build produces the late object and the original-IOHIDDevice
@@ -595,7 +599,7 @@ if not (hid_dir / 'NativeHidInput.late.o').is_file() or not (hid_dir / 'hid-orig
     hid_source = hid_source_dir / 'NativeHidInput.cpp'
     if not hid_source.is_file():
         hid_source_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(TOUCH_DIR / 'NativeHidInput.cpp', hid_source)
+        shutil.copyfile(TOUCH_SRC / 'NativeHidInput.cpp', hid_source)
     # build-sheng-hid-input.py accepts the exact v9 HID candidate or any
     # native-owner-ufs-cpu-desktop-* candidate whose original IOHIDFamily
     # instruction hash matches. This board only builds the PMGR/root-auth
@@ -624,19 +628,19 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-    TOUCH_DIR / 'MojitoTouchProbe.cpp',
-    TOUCH_DIR / 'HidInputProbe.cpp',
-    TOUCH_DIR / 'EldenTouchBoard.h',
-    TOUCH_DIR / 'Platform.c',
-    TOUCH_DIR / 'Platform.h',
-    TOUCH_DIR / 'Protocol.c',
-    TOUCH_DIR / 'Protocol.h',
-    TOUCH_DIR / 'PointReport.c',
-    TOUCH_DIR / 'PointReport.h',
+    TOUCH_SRC / 'MojitoTouchProbe.cpp',
+    TOUCH_SRC / 'HidInputProbe.cpp',
+    TOUCH_SRC / 'EldenTouchBoard.h',
+    TOUCH_SRC / 'Platform.c',
+    TOUCH_SRC / 'Platform.h',
+    TOUCH_SRC / 'Protocol.c',
+    TOUCH_SRC / 'Protocol.h',
+    TOUCH_SRC / 'PointReport.c',
+    TOUCH_SRC / 'PointReport.h',
     firmware_path,
     ROOT / 'drivers/QcomGeniSpi/GeniSpi.c',
     ROOT / 'drivers/QcomGeniSpi/GeniSpi.h',
-    TOUCH_DIR / 'NativeHidInput.cpp',
+    TOUCH_SRC / 'NativeHidInput.cpp',
     ROOT / 'scripts/build-sheng-hid-input.py',
     OUT / 'CopyPairs.h',
     source,
