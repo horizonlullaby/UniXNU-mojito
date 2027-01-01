@@ -41,6 +41,10 @@ extern "C" {
 volatile uint32_t native_legacy_transfer_calls;
 volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    (void)sink;
+    (void)context;
+}
 }
 
 static void mojitoReport(const char *format, ...) {
