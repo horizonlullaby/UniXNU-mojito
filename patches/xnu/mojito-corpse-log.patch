@@ -1,0 +1,15 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2039,6 +2039,12 @@
+ 			} else {
+ 				printf("Process[%d] crashed: %s. Too many corpses being created.\n", proc_getpid(p), p->p_comm);
+ 			}
++			printf("MOJITO_CORPSE pid=%d comm=%s rv=0x%x sig=%d exit=%d ns=%u code=0x%llx\n",
++			    proc_getpid(p), p->p_comm, (unsigned)rv,
++			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++			    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1,
++			    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0u,
++			    (unsigned long long)(p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL));
+ 			create_corpse = FALSE;
+ 		}
+ 	}

@@ -5,6 +5,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IORegistryEntry.h>
@@ -29,6 +30,10 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 IOService *native_legacy_display_allocate(void);
+void native_aes_static_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
+void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
+IOService *native_keyevents_allocate(void);
+unsigned native_legacy_fb_cache_mode(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 
 // The generic GOP provider weak-links these board-specific GPU/display BPU
@@ -71,6 +76,22 @@ static bool consoleReleased, hasPresented;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
+// Diagnostics retained for the compact late-probe summary. The full boot log
+// scrolls too quickly to photograph, so the summary is repeated while an
+// optional mojito-display-hold=<seconds> pause is active.
+static uint64_t observedVideoBase, observedVideoWidth, observedVideoHeight;
+static uint64_t observedVideoRowBytes, observedVideoDepth, observedVideoRotate;
+static uint64_t observedVideoDisplay, observedVideoOffset, observedVideoLength;
+static uint64_t observedMappingPhysical, observedMappingBytes;
+static uint32_t observedMappingWidth, observedMappingHeight;
+static unsigned observedMappingResult, observedDtMode, observedUnitScaleState;
+static unsigned observedUnitScaleActual, observedMapCache;
+static bool observedVideoOk, observedIoSurfaceFound;
+static bool observedDtPresent, observedDtAttached, observedNubStarted;
+static bool observedAttached, observedChosenExisted, observedChosenCreated;
+static bool cryptoWorkerStarted;
+static volatile uint32_t mojitoAksOpens, mojitoAksCalls, mojitoAksRefused;
+
 static void report(const char *format, ...) {
     char text[512];
     va_list args;
@@ -107,6 +128,125 @@ static bool publishOrMatchWord(IORegistryEntry *entry, const char *key,
     return result;
 }
 
+// Minimal strong hooks for the linked AppleKeyStoreState component. The
+// component is state-only here: aks=1 makes it answer the unlock/no-passcode
+// queries, and offline-key-events=1 asks the board glue to publish it.
+extern "C" {
+void native_keyevents_open_refused(void) {
+    uint32_t n = __atomic_add_fetch(&mojitoAksRefused, 1u, __ATOMIC_RELAXED);
+    if (n <= 3) report("MOJITO_AKS open refused count=%u\n", n);
+}
+
+bool native_aks_state_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned value = 0;
+        cached = PE_parse_boot_argn("aks", &value, sizeof(value)) && value == 1;
+    }
+    return cached == 1;
+}
+
+uint32_t native_aks_lock_state(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned value = 0;
+        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) ||
+            value > 7) value = 0;
+        cached = (int)value;
+    }
+    return (uint32_t)cached;
+}
+
+size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    if (!out || capacity < 8) return 0;
+    IORegistryEntry *chosen =
+        IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *id = chosen
+        ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))
+        : nullptr;
+    size_t n = 0;
+    if (id && id->getLength() >= 8 && id->getLength() <= capacity) {
+        const uint8_t *bytes =
+            static_cast<const uint8_t *>(id->getBytesNoCopy());
+        bool nonzero = false;
+        for (unsigned i = 0; i < id->getLength(); ++i) {
+            out[i] = bytes[i];
+            nonzero |= bytes[i] != 0;
+        }
+        if (nonzero) n = id->getLength();
+    }
+    OSSafeReleaseNULL(chosen);
+    return n;
+}
+
+void native_aks_opened(void) {
+    uint32_t n = __atomic_add_fetch(&mojitoAksOpens, 1u, __ATOMIC_RELAXED);
+    if (n <= 3) report("MOJITO_AKS opened=%u\n", n);
+}
+
+void native_aks_call(uint32_t selector, int32_t result) {
+    uint32_t n = __atomic_add_fetch(&mojitoAksCalls, 1u, __ATOMIC_RELAXED);
+    if (n <= 8 || result != 0) {
+        report("MOJITO_AKS call=%u selector=%u result=%d\n",
+               n, selector, result);
+    }
+}
+
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
+
+int native_aks_per_user_not_found(void) {
+    unsigned value = 0;
+    if (PE_parse_boot_argn("aks-user-notfound", &value, sizeof(value))) {
+        return value != 0;
+    }
+    return 0;
+}
+
+int native_aks_soft_screen_lock(void) {
+    unsigned value = 0;
+    if (PE_parse_boot_argn("aks-screen-lock", &value, sizeof(value))) {
+        return value != 0;
+    }
+    return 0;
+}
+}
+
+static void displaySummary(bool started) {
+    report("MOJITO_DISPLAY SUMMARY A video_ok=%u base=%llx w=%llu h=%llu stride=%llu depth=%llu rot=%u vdisp=%llu off=%llu len=%llu\n",
+           observedVideoOk,
+           (unsigned long long)observedVideoBase,
+           (unsigned long long)observedVideoWidth,
+           (unsigned long long)observedVideoHeight,
+           (unsigned long long)observedVideoRowBytes,
+           (unsigned long long)observedVideoDepth,
+           (unsigned long long)observedVideoRotate,
+           (unsigned long long)observedVideoDisplay,
+           (unsigned long long)observedVideoOffset,
+           (unsigned long long)observedVideoLength);
+    report("MOJITO_DISPLAY SUMMARY B isurf=%u dtmode=%u dtpresent=%u dtatt=%u nubstart=%u attach=%u start=%u map=%u mw=%u mh=%u mapbytes=%llu pa=%llx\n",
+           observedIoSurfaceFound, observedDtMode, observedDtPresent, observedDtAttached,
+           observedNubStarted, observedAttached, started,
+           observedMappingResult, observedMappingWidth, observedMappingHeight,
+           (unsigned long long)observedMappingBytes,
+           (unsigned long long)observedMappingPhysical);
+    report("MOJITO_DISPLAY SUMMARY C scale_state=%u scale=%u chosen_existed=%u chosen_created=%u cache=0x%x\n",
+           observedUnitScaleState, observedUnitScaleActual,
+           observedChosenExisted, observedChosenCreated, observedMapCache);
+}
+
+static void displaySummaryAndHold(bool started) {
+    displaySummary(started);
+    unsigned hold = 0;
+    if (!PE_parse_boot_argn("mojito-display-hold", &hold, sizeof(hold)) ||
+        hold == 0) return;
+    if (hold > 60) hold = 60;
+    for (unsigned i = 0; i < hold; ++i) {
+        IOSleep(1000);
+        report("MOJITO_DISPLAY HOLD %u/%u\n", i + 1, hold);
+        displaySummary(started);
+    }
+}
+
 static bool videoQualified(PE_Video &video) {
     int status = PE_current_console(&video);
     report("MOJITO_DISPLAY video status=%d base=%llx width=%llu height=%llu stride=%llu depth=%llu rotate=%u display=%llu offset=%llu length=%llu\n",
@@ -115,11 +255,144 @@ static bool videoQualified(PE_Video &video) {
            (unsigned long long)video.v_rowBytes, (unsigned long long)video.v_depth,
            (unsigned)video.v_rotate, (unsigned long long)video.v_display,
            (unsigned long long)video.v_offset, (unsigned long long)video.v_length);
-    return status == 0 && video.v_baseAddr != 0 && video.v_width != 0 &&
+    observedVideoBase = video.v_baseAddr;
+    observedVideoWidth = video.v_width;
+    observedVideoHeight = video.v_height;
+    observedVideoRowBytes = video.v_rowBytes;
+    observedVideoDepth = video.v_depth;
+    observedVideoRotate = video.v_rotate;
+    observedVideoDisplay = video.v_display;
+    observedVideoOffset = video.v_offset;
+    observedVideoLength = video.v_length;
+    observedVideoOk = status == 0 && video.v_baseAddr != 0 && video.v_width != 0 &&
            video.v_height != 0 && video.v_depth == 32 && video.v_rotate == 0 &&
            video.v_width <= 16384 && video.v_height <= 16384 &&
            (uint64_t)video.v_rowBytes >= (uint64_t)video.v_width * 4 &&
            (uint64_t)video.v_rowBytes <= (~0ULL / (uint64_t)video.v_height);
+    return observedVideoOk;
+}
+
+extern "C" unsigned native_legacy_fb_cache_mode(void) {
+    unsigned requested = 0;
+    PE_parse_boot_argn("fbwc", &requested, sizeof(requested));
+    PE_Video video = {};
+    bool videoOK = videoQualified(video);
+    unsigned mode = (requested == 1 && videoOK) ? 2u : 1u;
+    report("MOJITO_DISPLAY fb_cache_mode requested=%u video=%u mode=%u\n",
+           requested, videoOK, mode);
+    return mode;
+}
+
+static const OSMetaClass *metaClassNamed(const char *name) {
+    const OSSymbol *symbol = OSSymbol::withCString(name);
+    const OSMetaClass *meta =
+        symbol ? OSMetaClass::getMetaClassWithName(symbol) : nullptr;
+    OSSafeReleaseNULL(symbol);
+    return meta;
+}
+
+static void softwareAesProbeBlocking(void) {
+    kern_return_t loaded = OSKextLoadKextWithIdentifier(
+        "com.apple.iokit.IOCryptoAcceleratorFamily");
+    const OSMetaClass *parentMeta = metaClassNamed("IOAESAccelerator");
+    report("MOJITO_AES load=%d parent=%p\n", (int)loaded,
+           (const void *)parentMeta);
+    if (!parentMeta) {
+        report("MOJITO_AES parent IOAESAccelerator missing\n");
+        return;
+    }
+    if (!metaClassNamed("NativeAES")) {
+        void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (!handle) {
+            report("MOJITO_AES preModLoad failed\n");
+            return;
+        }
+        native_aes_static_init();
+        kern_return_t status = OSMetaClass::postModLoad(handle);
+        report("MOJITO_AES postModLoad status=%d\n", (int)status);
+        if (status) return;
+        if (!metaClassNamed("NativeAES")) {
+            report("MOJITO_AES metaclass missing after postModLoad\n");
+            return;
+        }
+    }
+    OSObject *object = OSMetaClass::allocClassWithName("NativeAES");
+    IOService *aes = OSDynamicCast(IOService, object);
+    IOService *parent = IOService::getResourceService();
+    if (!aes || !parent) {
+        OSSafeReleaseNULL(object);
+        report("MOJITO_AES allocate/parent failed\n");
+        return;
+    }
+    bool init = aes->init();
+    bool attach = init && aes->attach(parent);
+    bool started = attach && aes->start(parent);
+    report("MOJITO_AES init=%u attach=%u started=%u\n",
+           init, attach, started);
+    if (!started && attach) aes->detach(parent);
+    aes->release();
+}
+
+static void appleKeyStoreProbeBlocking(void) {
+    unsigned events = 0, original = 0;
+    if (!PE_parse_boot_argn("offline-key-events", &events, sizeof(events)) ||
+        events != 1) {
+        report("MOJITO_AKS offline-key-events not set\n");
+        return;
+    }
+    if (!native_aks_state_enabled()) {
+        report("MOJITO_AKS aks not enabled\n");
+        return;
+    }
+    PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
+    if (original) {
+        report("MOJITO_AKS original keystore requested; owned state service skipped\n");
+        return;
+    }
+    if (metaClassNamed("AppleKeyStore")) {
+        report("MOJITO_AKS AppleKeyStore class already present\n");
+        return;
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        report("MOJITO_AKS preModLoad failed\n");
+        return;
+    }
+    native_keyevents_static_init();
+    kern_return_t status = OSMetaClass::postModLoad(handle);
+    report("MOJITO_AKS postModLoad status=%d\n", (int)status);
+    if (status) return;
+    IOService *service = native_keyevents_allocate();
+    IOService *parent = IOService::getResourceService();
+    if (!service || !parent) {
+        OSSafeReleaseNULL(service);
+        report("MOJITO_AKS allocate/parent failed\n");
+        return;
+    }
+    bool init = service->init();
+    bool attach = init && service->attach(parent);
+    bool started = attach && service->start(parent);
+    report("MOJITO_AKS init=%u attach=%u started=%u\n",
+           init, attach, started);
+    if (!started && attach) service->detach(parent);
+    service->release();
+}
+
+static void cryptoWorker(void *, wait_result_t) {
+    softwareAesProbeBlocking();
+    appleKeyStoreProbeBlocking();
+    thread_terminate(current_thread());
+}
+
+static void startCryptoWorkerOnce(void) {
+    if (cryptoWorkerStarted) return;
+    cryptoWorkerStarted = true;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(cryptoWorker, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        report("MOJITO_DISPLAY crypto worker creation failed\n");
+    }
 }
 
 static bool originalClassQualified() {
@@ -200,6 +473,7 @@ extern "C" void native_legacy_display_probe(void) {
 }
 
 extern "C" void native_legacy_display_late_probe(void) {
+    startCryptoWorkerOnce();
     IOService *display = pendingLegacyDisplay;
     if (!display) {
         unsigned legacyRegister = 0;
@@ -217,7 +491,10 @@ extern "C" void native_legacy_display_late_probe(void) {
     bool videoOK = videoQualified(video);
     report("MOJITO_DISPLAY late probe display=%p stage=%u video=%u\n",
            (void *)display, stage, videoOK);
-    if (!videoOK) return;
+    if (!videoOK) {
+        displaySummaryAndHold(false);
+        return;
+    }
 
     kern_return_t surfaceStatus =
         OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
@@ -237,6 +514,7 @@ extern "C" void native_legacy_display_late_probe(void) {
         ? IOService::waitForMatchingService(matching, 5000000000ULL)
         : nullptr;
     bool surfaceFound = surface != nullptr;
+    observedIoSurfaceFound = surfaceFound;
     report("MOJITO_DISPLAY IOSurface status=%d found=%u\n",
            (int)surfaceStatus, surfaceFound);
     OSSafeReleaseNULL(surface);
@@ -244,15 +522,38 @@ extern "C" void native_legacy_display_late_probe(void) {
     if (!surfaceFound) {
         pendingLegacyDisplay = nullptr;
         display->release();
+        displaySummaryAndHold(false);
         return;
     }
 
     IOService *nub = new IOService;
     IOService *parent = IOService::getResourceService();
     IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
-    IOMemoryDescriptor *memory = IODeviceMemory::withRange(
-        video.v_baseAddr,
-        (uint64_t)video.v_rowBytes * (uint64_t)video.v_height);
+    observedDtMode = dtParent ? 1u : 0u;
+    if (!dtParent) {
+        // Some minimal Mojito device trees do not publish /arm-io. Attach the
+        // display nub to the IODT root instead, so it still has a real device
+        // tree path and the display-subsystem property.
+        dtParent = IORegistryEntry::fromPath("/", gIODTPlane);
+        if (dtParent) observedDtMode = 2u;
+    }
+    observedDtPresent = dtParent != nullptr;
+    IOMemoryDescriptor *memory = nullptr;
+    unsigned fbCache = native_legacy_fb_cache_mode();
+    if (fbCache == 2) {
+        IOAddressRange range = {
+            video.v_baseAddr,
+            (uint64_t)video.v_rowBytes * (uint64_t)video.v_height
+        };
+        memory = IOMemoryDescriptor::withOptions(
+            &range, 1, 0, nullptr,
+            kIOMemoryTypePhysical64 | kIODirectionInOut |
+                (kIOWriteCombineCache << kIOMemoryBufferCacheShift));
+    } else {
+        memory = IODeviceMemory::withRange(
+            video.v_baseAddr,
+            (uint64_t)video.v_rowBytes * (uint64_t)video.v_height);
+    }
     OSArray *ranges = OSArray::withCapacity(1);
     bool nubAttached = false, nubStarted = false, dtAttached = false;
     bool attached = false, started = false;
@@ -267,8 +568,11 @@ extern "C" void native_legacy_display_late_probe(void) {
 
         const char type[] = "display-subsystem";
         OSData *data = OSData::withBytes(type, sizeof(type));
-        if (nubStarted && dtParent && data &&
-            nub->setProperty("device_type", data)) {
+        bool typeSet = false;
+        if (nubStarted && data) {
+            typeSet = nub->setProperty("device_type", data);
+        }
+        if (nubStarted && dtParent && typeSet) {
             nub->setName("gop-display", gIODTPlane);
             dtAttached = nub->attachToParent(dtParent, gIODTPlane);
         }
@@ -276,8 +580,9 @@ extern "C" void native_legacy_display_late_probe(void) {
 
         // Require the real /arm-io node when the DT is present, as on sheng.
         // If this platform does not publish /arm-io, still let the provider
-        // probe the already-started memory resource.
-        bool dtReady = dtAttached || !dtParent;
+        // probe the already-started memory resource even if a root attach
+        // attempt fails.
+        bool dtReady = dtAttached || observedDtMode != 1u;
         if (nubStarted && dtReady &&
             display->probe(nub, &score) == display) {
             attached = display->attach(nub);
@@ -285,6 +590,9 @@ extern "C" void native_legacy_display_late_probe(void) {
         report("MOJITO_DISPLAY nub=%p parent=%p dt=%p nubAttach=%u nubStart=%u dtAttach=%u score=%d attached=%u\n",
                (void *)nub, (void *)parent, (void *)dtParent,
                nubAttached, nubStarted, dtAttached, (int)score, attached);
+        observedDtAttached = dtAttached;
+        observedNubStarted = nubStarted;
+        observedAttached = attached;
         if (attached) {
             activeDisplay = display;
             stage = 3;
@@ -298,6 +606,7 @@ extern "C" void native_legacy_display_late_probe(void) {
                 OSSafeReleaseNULL(dtParent);
                 report("MOJITO_DISPLAY READY display=%p stage=%u\n",
                        (void *)display, stage);
+                displaySummaryAndHold(true);
                 return;
             }
             activeDisplay = nullptr;
@@ -319,6 +628,7 @@ extern "C" void native_legacy_display_late_probe(void) {
     OSSafeReleaseNULL(nub);
     pendingLegacyDisplay = nullptr;
     display->release();
+    displaySummaryAndHold(false);
 }
 
 extern "C" {
@@ -333,12 +643,21 @@ bool native_legacy_gop_mapping_observed(IOService *display,
         mapping->getPhysicalAddress() == video.v_baseAddr &&
         mapping->getLength() >=
             (uint64_t)video.v_rowBytes * (uint64_t)video.v_height;
+    observedMappingPhysical = mapping
+        ? (uint64_t)mapping->getPhysicalAddress() : 0ULL;
+    observedMappingBytes = mapping ? (uint64_t)mapping->getLength() : 0ULL;
+    observedMapCache = mapping
+        ? (unsigned)(mapping->getMapOptions() & kIOMapCacheMask) : 0u;
+    observedMappingWidth = width;
+    observedMappingHeight = height;
+    observedMappingResult = good ? 1u : 0u;
 
     if (good) {
         unsigned enabled = 0;
         PE_parse_boot_argn("offline-legacy-unit-scale", &enabled,
                            sizeof(enabled));
         if (enabled) {
+            if (observedUnitScaleState != 2u) observedUnitScaleState = 1u;
             unsigned phase = 0;
             PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
             report("MOJITO_DISPLAY unit-scale request=%u phase=%u\n",
@@ -349,6 +668,16 @@ bool native_legacy_gop_mapping_observed(IOService *display,
             } else {
                 unitScaleChosen =
                     IORegistryEntry::fromPath("/chosen", gIODTPlane);
+                if (unitScaleChosen) {
+                    observedChosenExisted = true;
+                } else {
+                    // Mojito's minimal ODT may not publish /chosen. Create the
+                    // standard node so the original display family can read
+                    // display-scale/display-rotation.
+                    unitScaleChosen =
+                        IORegistryEntry::fromPath("/chosen", gIODTPlane, true);
+                    observedChosenCreated = unitScaleChosen != nullptr;
+                }
                 if (!unitScaleChosen ||
                     !publishOrMatchWord(unitScaleChosen, "display-scale",
                                         enabled, unitScaleAdded) ||
@@ -356,8 +685,8 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                                         video.v_rotate, unitRotationAdded)) {
                     finishUnitScalePolicy(false);
                     // The UI scale is a convenience policy, not a prerequisite
-                    // for presenting the firmware framebuffer. Mojito's minimal
-                    // DT may not publish /chosen; keep the GOP path working.
+                    // for presenting the firmware framebuffer. Keep the GOP
+                    // path working if the DT still refuses the node/properties.
                     report("MOJITO_DISPLAY unit-scale unavailable; continuing at native scale\n");
                 } else {
                     OSData *scale = OSDynamicCast(
@@ -375,12 +704,16 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                                sizeof(actualScale));
                         memcpy(&actualRotation, rotation->getBytesNoCopy(),
                                sizeof(actualRotation));
+                        observedUnitScaleActual = actualScale;
                         report("MOJITO_DISPLAY unit-scale=%u actual=%u rotation=%u\n",
                                enabled, actualScale, actualRotation);
                         if (actualScale != enabled ||
                             actualRotation != video.v_rotate) {
                             finishUnitScalePolicy(false);
+                            observedUnitScaleState = 1u;
                             report("MOJITO_DISPLAY unit-scale mismatch; continuing\n");
+                        } else {
+                            observedUnitScaleState = 2u;
                         }
                     }
                 }
@@ -388,10 +721,10 @@ bool native_legacy_gop_mapping_observed(IOService *display,
         }
     }
     if (good) qualifiedMapping = mapping;
-    report("MOJITO_DISPLAY mapping=%u pa=%llx bytes=%llu width=%u height=%u\n",
+    report("MOJITO_DISPLAY mapping=%u pa=%llx bytes=%llu width=%u height=%u cache=0x%x\n",
            good, mapping ? (unsigned long long)mapping->getPhysicalAddress() : 0ULL,
            mapping ? (unsigned long long)mapping->getLength() : 0ULL,
-           width, height);
+           width, height, observedMapCache);
     return good;
 }
 
@@ -420,13 +753,13 @@ void native_legacy_registration_observed(IOService *display) {
 }
 
 void native_legacy_client_enter(task_t, uint32_t type) {
-    if (++clients <= 20) {
+    if (++clients <= 4) {
         report("MOJITO_DISPLAY client enter type=%u\n", type);
     }
 }
 
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
-    if (clients <= 20) {
+    if (clients <= 4) {
         report("MOJITO_DISPLAY client status=%x class=%s\n",
                (unsigned)status,
                client && client->getMetaClass()
@@ -438,7 +771,7 @@ void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
 void native_legacy_pm_observed(unsigned event, IOReturn status,
                                unsigned long ordinal) {
     static unsigned reports;
-    if (++reports <= 32) {
+    if (++reports <= 8) {
         report("MOJITO_DISPLAY PM event=%u status=%x ordinal=%lu\n",
                event, (unsigned)status, ordinal);
     }
@@ -451,7 +784,7 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason,
                                             const void *, const void *) {
     static unsigned rejections;
     if (!accepted) ++rejections;
-    if (++validations <= 32 || (!accepted && rejections <= 16)) {
+    if (++validations <= 3 || (!accepted && rejections <= 16)) {
         report("MOJITO_DISPLAY swap=%u accepted=%u reason=%u rej=%u\n",
                validations, accepted, reason, rejections);
     }
@@ -460,7 +793,8 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason,
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format,
                                     uint32_t planes, uint64_t stride,
                                     uint64_t allocation, uint64_t bytes) {
-    if (validations <= 32) {
+    static unsigned rejectedSurfaces;
+    if (validations <= 3 || ++rejectedSurfaces <= 8) {
         report("MOJITO_DISPLAY rejected surface=%llux%llu format=%x planes=%u stride=%llu allocation=%llu bytes=%llu\n",
                (unsigned long long)w, (unsigned long long)h, format, planes,
                (unsigned long long)stride, (unsigned long long)allocation,
@@ -471,7 +805,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format,
 void native_legacy_frame_observed(unsigned kind, uint64_t count,
                                   uint64_t minx, uint64_t miny,
                                   uint64_t maxx, uint64_t maxy) {
-    if (++frames <= 32) {
+    if (++frames <= 3) {
         report("MOJITO_DISPLAY frame=%u kind=%u pixels=%llu bounds=%llu,%llu-%llu,%llu\n",
                frames, kind, (unsigned long long)count,
                (unsigned long long)minx, (unsigned long long)miny,
@@ -482,7 +816,7 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count,
 void native_legacy_frame_colors_observed(const uint32_t *colors,
                                          const uint64_t *counts,
                                          uint64_t other) {
-    if (frames <= 8 && colors && counts) {
+    if (frames <= 3 && colors && counts) {
         report("MOJITO_DISPLAY colors=%x/%llu,%x/%llu other=%llu\n",
                colors[0], (unsigned long long)counts[0],
                colors[1], (unsigned long long)counts[1],
@@ -492,7 +826,7 @@ void native_legacy_frame_colors_observed(const uint32_t *colors,
 
 void native_legacy_transfer_observed(IOReturn status, const void *,
                                      uint64_t bytes) {
-    if (++transfers <= 32 || status) {
+    if (++transfers <= 3 || status) {
         report("MOJITO_DISPLAY transfer=%u status=%x bytes=%llu\n",
                transfers, (unsigned)status, (unsigned long long)bytes);
     }
@@ -506,14 +840,14 @@ void native_legacy_transfer_observed(IOReturn status, const void *,
 }
 
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
-    if (transfers <= 32) {
+    if (transfers < 3) {
         report("MOJITO_DISPLAY CPU copy bytes=%llu ticks=%llu\n",
                (unsigned long long)bytes, (unsigned long long)ticks);
     }
 }
 
 void native_legacy_retirement_observed(IOService *) {
-    if (++retirements <= 32) {
+    if (++retirements <= 3) {
         report("MOJITO_DISPLAY retired=%u\n", retirements);
     }
 }
@@ -525,14 +859,14 @@ bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t,
 
 void native_legacy_gpu_fallback_observed(int status) {
     static unsigned fallbacks;
-    if (++fallbacks <= 8) {
+    if (++fallbacks <= 4) {
         report("MOJITO_DISPLAY unexpected GPU fallback=%d\n", status);
     }
 }
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     static unsigned counts[6];
-    if (event < 6 && ++counts[event] <= 3) {
+    if (event < 6 && ++counts[event] <= 1) {
         report("MOJITO_DISPLAY vsync event=%u hz=%u\n", event, hz);
     }
 }

@@ -179,6 +179,94 @@ for i in range(168, 358):
 header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
+# Paired-store copy for the write-combined GOP mapping. This is the v95/v104
+# mechanism: only active when the framebuffer mapping carries the
+# write-combine cache option; otherwise the provider keeps its original copy.
+copy_pairs = r'''/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#pragma once
+/* Include NativeLegacyRequest.h first: retain its established bounds rules. */
+static inline void mojito_fb_store_pair(volatile void *destination,uint64_t a,uint64_t b)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("stp %x0, %x1, [%2]"::"r"(a),"r"(b),"r"(destination):"memory");
+#else
+    volatile uint64_t *out=(volatile uint64_t *)destination;out[0]=a;out[1]=b;
+#endif
+}
+static __attribute__((noinline)) int mojito_fb_copy_pairs(int writeCombine,volatile void *destination,
+    uint64_t destinationBytes,uint64_t destinationStride,const void *source,
+    uint64_t sourceBytes,uint64_t sourceStride,uint32_t width,uint32_t height)
+{
+    if(!writeCombine)return -1;
+    if(!native_legacy_copy_layout(destination,destinationBytes,destinationStride,
+        source,sourceBytes,sourceStride,width,height))return 0;
+    uintptr_t dst=(uintptr_t)destination,src=(uintptr_t)source;
+    if((dst|src|destinationStride|sourceStride)&15)return -1;
+    if(dst<src+sourceBytes&&src<dst+destinationBytes)return -1;
+    const uint64_t rowBytes=(uint64_t)width*4;
+    for(uint32_t row=0;row<height;row++){
+        volatile unsigned char *out=(volatile unsigned char *)(dst+row*destinationStride);
+        const unsigned char *in=(const unsigned char *)(src+row*sourceStride);
+        uint64_t offset=0;
+        for(;offset+64<=rowBytes;offset+=64){
+            for(unsigned pair=0;pair<4;pair++){
+                uint64_t a,b;uint64_t at=offset+pair*16;
+                __builtin_memcpy(&a,in+at,8);__builtin_memcpy(&b,in+at+8,8);
+                mojito_fb_store_pair(out+at,a,b);
+            }
+        }
+        for(;offset+16<=rowBytes;offset+=16){
+            uint64_t a,b;__builtin_memcpy(&a,in+offset,8);__builtin_memcpy(&b,in+offset+8,8);
+            mojito_fb_store_pair(out+offset,a,b);
+        }
+        for(;offset<rowBytes;offset+=4){
+            uint32_t pixel;__builtin_memcpy(&pixel,in+offset,4);
+            *(volatile uint32_t *)(out+offset)=pixel;
+        }
+    }
+    return 1;
+}
+'''
+(OUT / 'CopyPairs.h').write_text(copy_pairs)
+
+provider_path = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+provider_text = provider_path.read_text()
+if '#include "CopyPairs.h"' not in provider_text:
+    include_anchor = '#include "NativeLegacyRequest.h"'
+    require(include_anchor in provider_text, 'NativeLegacyRequest include missing')
+    provider_text = provider_text.replace(
+        include_anchor, include_anchor + '\n#include "CopyPairs.h"', 1)
+if 'MOJITO_FBWC_PATCH' not in provider_text:
+    guard_decl = 'extern "C" __attribute__((noreturn)) void native_legacy_backend_guard'
+    require(guard_decl in provider_text, 'backend guard declaration missing')
+    provider_text = provider_text.replace(
+        guard_decl,
+        'extern "C" unsigned native_legacy_fb_cache_mode(void); /* MOJITO_FBWC_PATCH */\n' + guard_decl,
+        1)
+    map_old = 'IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);'
+    map_new = ('unsigned cache=native_legacy_fb_cache_mode();if(!cache)return false; /* MOJITO_FBWC_PATCH */\n'
+               '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,cache==2?kIOMapWriteCombineCache:kIOMapInhibitCache);')
+    require(map_old in provider_text, 'provider mapping line missing')
+    provider_text = provider_text.replace(map_old, map_new, 1)
+if 'mojito_fb_copy_pairs(' not in provider_text:
+    copy_old = '''        if(stored==UINT64_MAX) {
+            shadowValid=false;
+            if(!native_legacy_copy_pixels('''
+    copy_new = '''        if(stored==UINT64_MAX) {
+            shadowValid=false;
+            /* MOJITO_PAIR_COPY: paired stores only on the qualified WC mapping. */
+            int pairCopied=mojito_fb_copy_pairs((bootMapping->getMapOptions()&kIOMapCacheMask)==kIOMapWriteCombineCache,
+                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+                source->getLength(),sourceStride,width,height);
+            if(pairCopied==0) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            if(pairCopied<0 && !native_legacy_copy_pixels('''
+    require(copy_old in provider_text, 'provider plain copy block missing')
+    provider_text = provider_text.replace(copy_old, copy_new, 1)
+provider_path.write_text(provider_text)
+
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
@@ -383,6 +471,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o',
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+    OUT / 'CopyPairs.h',
     source,
 ]
 sources = [path for path in sources if path.is_file()]
