@@ -588,6 +588,14 @@ compile_cpp(TOUCH_DIR / 'HidInputProbe.cpp', hid_probe_object,
 # step was skipped.
 hid_dir = ROOT / 'build/sheng-hid-input'
 if not (hid_dir / 'NativeHidInput.late.o').is_file() or not (hid_dir / 'hid-original-bindings.o').is_file():
+    # Keep the pinned ShengHidInput source in the board repository so the
+    # bootstrap pass does not need the component build (whose unmodified
+    # builder looks for a candidate name this board never creates).
+    hid_source_dir = ROOT / 'drivers/ShengHidInput'
+    hid_source = hid_source_dir / 'NativeHidInput.cpp'
+    if not hid_source.is_file():
+        hid_source_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TOUCH_DIR / 'NativeHidInput.cpp', hid_source)
     # build-sheng-hid-input.py accepts the exact v9 HID candidate or any
     # native-owner-ufs-cpu-desktop-* candidate whose original IOHIDFamily
     # instruction hash matches. This board only builds the PMGR/root-auth
@@ -628,7 +636,7 @@ sources = [
     firmware_path,
     ROOT / 'drivers/QcomGeniSpi/GeniSpi.c',
     ROOT / 'drivers/QcomGeniSpi/GeniSpi.h',
-    ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp',
+    TOUCH_DIR / 'NativeHidInput.cpp',
     ROOT / 'scripts/build-sheng-hid-input.py',
     OUT / 'CopyPairs.h',
     source,

@@ -50,7 +50,6 @@ include = [
   "SoftwareAES",
   "AppleKeyStoreState",
   "QcomGeniSpi",
-  "ShengHidInput",
   "ShengNovatekTouch",
   "ShengUfs",
   "GopFramebuffer",
