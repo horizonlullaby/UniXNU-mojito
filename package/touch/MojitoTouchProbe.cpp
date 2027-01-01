@@ -88,7 +88,7 @@ static bool gTouchStarted;
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 static volatile unsigned gTouchStage, gTouchPoll, gTouchPts, gTouchIrq, gTouchChip;
-static volatile int gTouchError, gTouchX = -1, gTouchY = -1, gTouchGpio = 1;
+static volatile int gTouchError, gTouchX = -1, gTouchY = -1, gTouchGpio = -1;
 static volatile bool gTouchSpiOk, gTouchFwOk;
 
 static const char *mojitoHidState(void) {
@@ -111,6 +111,13 @@ static void mojitoTouchStay(unsigned stage, int error) {
         mojitoTouchPrintStat();
         IOSleep(5000);
     }
+}
+
+static void mojitoHidWorker(void *argument, wait_result_t) {
+    (void)argument;
+    mojitoReport("MOJITO_HID thread-enter\n");
+    if (&native_hid_input_probe) native_hid_input_probe();
+    mojitoReport("MOJITO_HID thread-done stage=%u\n", native_hid_stage);
 }
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
@@ -193,6 +200,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     if (gTouchStarted) return;
     gTouchStarted = true;
     MojitoTouchContext &c = gTouch;
+    mojitoReport("MOJITO_TOUCH enter\n");
 
     gTouchStage = 1;
     if (!mapPhysical(ELDEN_TOUCH_GCC_BASE, 0x60000, c.gcc) ||
@@ -205,9 +213,10 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
         mojitoReport("MOJITO_TOUCH map-failed\n");
         mojitoTouchStay(1, -1);
     }
-    gTouchGpio = touchRead(&c, EldenTouchIrq, 4) & 1u;
+    mojitoReport("MOJITO_TOUCH map-ok\n");
 
     gTouchStage = 2;
+    mojitoReport("MOJITO_TOUCH spi-enter\n");
     c.platform.io = { &c, touchRead, touchWrite, touchDelay };
     int error = elden_touch_platform_acquire(&c.platform);
     mojitoReport("MOJITO_TOUCH platform=%d stage=%u fifo-disabled=%u width=%u depth=%u max-hz=%u\n",
@@ -215,10 +224,12 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  c.platform.spi.info.fifo_width_bits, c.platform.spi.info.tx_fifo_depth,
                  ELDEN_TOUCH_SPI_MAX_HZ);
     if (error) mojitoTouchStay(2, error);
+    mojitoReport("MOJITO_TOUCH spi-ok\n");
     gTouchSpiOk = true;
     gTouchError = 0;
 
     gTouchStage = 3;
+    mojitoReport("MOJITO_TOUCH fw-preflight\n");
     EldenNvtImage image = {};
     error = elden_nvt_image(&image, mojito_touch_firmware, mojito_touch_firmware_size);
     if (error) {
@@ -227,6 +238,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     }
 
     gTouchStage = 4;
+    mojitoReport("MOJITO_TOUCH fw-enter\n");
     c.device.context = &c;
     c.device.transfer = touchProtocolTransfer;
     c.device.delay_us = touchProtocolDelay;
@@ -243,27 +255,29 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  c.device.pid, c.device.firmware_version, c.device.cascade,
                  c.device.stage);
     if (error) mojitoTouchStay(4, error);
+    mojitoReport("MOJITO_TOUCH fw-ok\n");
     gTouchFwOk = true;
     gTouchError = 0;
 
     gTouchStage = 5;
-    if (&native_hid_input_probe) native_hid_input_probe();
+    mojitoReport("MOJITO_TOUCH hid-enter\n");
+    thread_t hidThread = nullptr;
+    if (kernel_thread_start(mojitoHidWorker, nullptr, &hidThread) == KERN_SUCCESS) {
+        thread_deallocate(hidThread);
+        mojitoReport("MOJITO_TOUCH hid-spawned\n");
+    } else {
+        mojitoReport("MOJITO_TOUCH hid-spawn-failed\n");
+    }
     gTouchStage = 6;
+    mojitoReport("MOJITO_TOUCH poll-enter\n");
 
     unsigned invalid = 0;
-    unsigned lastGpio = gTouchGpio;
     elden_nvt_frame previous = {};
     bool havePrevious = false;
     bool firstPoint = false;
 
     for (;;) {
         gTouchPoll = gTouchPoll + 1u;
-        const unsigned gpio = touchRead(&c, EldenTouchIrq, 4) & 1u;
-        if (gpio != lastGpio) {
-            if (gpio == 0u) gTouchIrq = gTouchIrq + 1u;
-            lastGpio = gpio;
-        }
-        gTouchGpio = (int)gpio;
 
         uint8_t packet[ELDEN_NVT_POINT_BYTES];
         error = elden_nvt_points(&c.device, packet);

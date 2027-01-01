@@ -13,6 +13,7 @@
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
+#include <sys/systm.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
@@ -227,12 +228,15 @@ void native_hid_input_probe(void) {
     unsigned enabled=0;
     if(!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1)return;
     if(native_hid_stage)return;
+    printf("MOJITO_HID enter\n");
     native_hid_stage=1;
+    printf("MOJITO_HID load\n");
     native_hid_load_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if(!native_hid_load_status)
         native_hid_matching_load_status=OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
             true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
     native_hid_stage=2;
+    printf("MOJITO_HID load-status=%d match=%d\n", native_hid_load_status, native_hid_matching_load_status);
     const char *names[]={"IOHIDUserDevice","IOHIDEventDriver","IOHIDEventService","IOHIDResourceDeviceUserClient","IOHIDDevice"};
     for(unsigned i=0;i<5;++i) {
         const OSSymbol *name=OSSymbol::withCString(names[i]);
@@ -241,22 +245,30 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(name);
     }
     if(native_hid_load_status==0) {
+        printf("MOJITO_HID wait-resource\n");
         OSDictionary *match=IOService::serviceMatching("IOHIDResource");
         IOService *resource=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
         native_hid_resource_found=resource!=nullptr;
+        printf("MOJITO_HID resource=%u\n", native_hid_resource_found);
         unsigned sendHome=0;PE_parse_boot_argn("offline-hid-home",&sendHome,sizeof(sendHome));
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
+            printf("MOJITO_HID create\n");
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if(handle) {
                 native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
+                printf("MOJITO_HID meta=%d\n", native_hid_input_meta_status);
                 if(!native_hid_input_meta_status) {
                     IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
                     bool valid=device && device->metaCast("IOHIDDevice") && device->init();
+                    printf("MOJITO_HID init=%d\n", valid?1:0);
                     native_hid_input_observed(0,valid?0:kIOReturnError);
                     bool attached=valid && device->attach(resource);
+                    printf("MOJITO_HID attach=%d\n", attached?1:0);
                     native_hid_input_observed(1,attached?0:kIOReturnError);
+                    printf("MOJITO_HID start-enter\n");
                     bool started=attached && device->start(resource);
+                    printf("MOJITO_HID start=%d\n", started?1:0);
                     if(!started) {
                         native_hid_input_observed(7,kIOReturnError);
                         if(attached)device->detach(resource);
@@ -295,6 +307,9 @@ void native_hid_input_probe(void) {
                     // service attachment and timer remain genuine live objects.
                 }
             }
+        } else {
+            printf("MOJITO_HID skip resource=%u home=%u size=%u\n",
+                   native_hid_resource_found, sendHome, native_hid_class_sizes[4]);
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         unsigned alsMode = 0;
@@ -318,6 +333,6 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);
     }
     native_hid_stage=3;native_hid_checkpoint();
+    printf("MOJITO_HID done stage=%u\n", native_hid_stage);
 }
 }
-
