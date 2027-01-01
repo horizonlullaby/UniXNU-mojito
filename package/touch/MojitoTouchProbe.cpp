@@ -90,6 +90,7 @@ static void *gTouchSinkContext;
 static volatile unsigned gTouchStage, gTouchPoll, gTouchPts, gTouchIrq, gTouchChip;
 static volatile int gTouchError, gTouchX = -1, gTouchY = -1, gTouchGpio = -1;
 static volatile bool gTouchSpiOk, gTouchFwOk;
+static bool gTouchStatPeriodic;
 
 static const char *mojitoHidState(void) {
     if (__atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED) > 0u) return "open";
@@ -98,18 +99,26 @@ static const char *mojitoHidState(void) {
 }
 
 static void mojitoTouchPrintStat(void) {
-    mojitoReport("MOJITO_TOUCH stat: stage=%u err=%d spi=%s chip=0x%04x fw=%s hid=%s gpio162=%d irq=%u poll=%u pts=%u xy=%d,%d\n",
+    mojitoReport("MOJITO_TOUCH stat: stage=%u err=%d spi=%s chip=0x%04x fw=%s hid=%s gpio162=%d irq=%u poll=%u pts=%u xy=%d,%d pstage=%u proto=%u status=0x%08x ifd=0x%x fifo=%u pins=%08x/%08x/%08x/%08x irqpin=%08x\n",
                  gTouchStage, gTouchError, gTouchSpiOk ? "ok" : "err",
                  gTouchChip, gTouchFwOk ? "ok" : "err", mojitoHidState(),
-                 gTouchGpio, gTouchIrq, gTouchPoll, gTouchPts, gTouchX, gTouchY);
+                 gTouchGpio, gTouchIrq, gTouchPoll, gTouchPts, gTouchX, gTouchY,
+                 gTouch.platform.stage, gTouch.platform.spi.info.protocol,
+                 gTouch.platform.spi.info.geni_status, gTouch.platform.spi.info.if_disable,
+                 gTouch.platform.spi.info.fifo_disabled,
+                 gTouch.platform.pin[0], gTouch.platform.pin[1],
+                 gTouch.platform.pin[2], gTouch.platform.pin[3],
+                 gTouch.platform.irq_pin);
 }
 
 static void mojitoTouchStay(unsigned stage, int error) {
     gTouchStage = stage;
     gTouchError = error;
+    mojitoTouchPrintStat();
+    if (!gTouchStatPeriodic) return;
     for (;;) {
-        mojitoTouchPrintStat();
         IOSleep(5000);
+        mojitoTouchPrintStat();
     }
 }
 
@@ -212,6 +221,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
         !mapPhysical(ELDEN_TOUCH_QUP_BASE, ELDEN_TOUCH_QUP_SIZE, c.qup)) {
         mojitoReport("MOJITO_TOUCH map-failed\n");
         mojitoTouchStay(1, -1);
+        return;
     }
     mojitoReport("MOJITO_TOUCH map-ok\n");
 
@@ -231,6 +241,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                      c.platform.pin[0], c.platform.pin[1], c.platform.pin[2], c.platform.pin[3],
                      c.platform.irq_pin);
         mojitoTouchStay(2, error);
+        return;
     }
     mojitoReport("MOJITO_TOUCH spi-ok\n");
     gTouchSpiOk = true;
@@ -243,6 +254,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     if (error) {
         mojitoReport("MOJITO_TOUCH firmware-preflight=%d\n", error);
         mojitoTouchStay(3, error);
+        return;
     }
 
     gTouchStage = 4;
@@ -262,7 +274,10 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  c.device.trim[3], c.device.trim[4], c.device.trim[5],
                  c.device.pid, c.device.firmware_version, c.device.cascade,
                  c.device.stage);
-    if (error) mojitoTouchStay(4, error);
+    if (error) {
+        mojitoTouchStay(4, error);
+        return;
+    }
     mojitoReport("MOJITO_TOUCH fw-ok\n");
     gTouchFwOk = true;
     gTouchError = 0;
@@ -294,7 +309,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
             invalid++;
             if (invalid <= 4u) mojitoReport("MOJITO_TOUCH read-error=%d invalid=%u\n", error, invalid);
             IOSleep(8);
-            if (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u) mojitoTouchPrintStat();
+            if (gTouchStatPeriodic && (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u)) mojitoTouchPrintStat();
             continue;
         }
         invalid = 0;
@@ -326,7 +341,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                 havePrevious = true;
             }
         }
-        if (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u) mojitoTouchPrintStat();
+        if (gTouchStatPeriodic && (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u)) mojitoTouchPrintStat();
         IOSleep(8);
     }
 }
@@ -334,6 +349,8 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
 extern "C" void mojito_touch_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("touch", &enabled, sizeof(enabled)) || enabled != 4) return;
+    unsigned stat = 0;
+    gTouchStatPeriodic = PE_parse_boot_argn("touch-stat", &stat, sizeof(stat)) && stat == 1;
     if (gTouchStarted) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(mojitoTouchWorker, nullptr, &thread) == KERN_SUCCESS)
