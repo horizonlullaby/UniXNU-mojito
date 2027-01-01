@@ -35,6 +35,8 @@ extern "C" {
 extern const uint8_t mojito_touch_firmware[];
 extern const uint32_t mojito_touch_firmware_size;
 extern void native_hid_input_probe(void);
+extern volatile uint32_t native_hid_stage;
+extern volatile int native_hid_input_results[8];
 }
 
 extern "C" {
@@ -85,6 +87,13 @@ static MojitoTouchContext gTouch;
 static bool gTouchStarted;
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
+
+static void mojitoTouchStay(unsigned stage, int error) {
+    for (;;) {
+        mojitoReport("MOJITO_TOUCH st=%u r=%d f=0 c=0 h=0\n", stage, error);
+        IOSleep(1000);
+    }
+}
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gTouchSinkContext = context;
@@ -175,7 +184,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
         !mapPhysical(ELDEN_TOUCH_SE_BASE, ELDEN_TOUCH_SE_SIZE, c.se) ||
         !mapPhysical(ELDEN_TOUCH_QUP_BASE, ELDEN_TOUCH_QUP_SIZE, c.qup)) {
         mojitoReport("MOJITO_TOUCH map-failed\n");
-        return;
+        mojitoTouchStay(1, -1);
     }
 
     c.platform.io = { &c, touchRead, touchWrite, touchDelay };
@@ -184,13 +193,13 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  error, c.platform.stage, c.platform.spi.info.fifo_disabled,
                  c.platform.spi.info.fifo_width_bits, c.platform.spi.info.tx_fifo_depth,
                  ELDEN_TOUCH_SPI_MAX_HZ);
-    if (error) return;
+    if (error) mojitoTouchStay(2, error);
 
     EldenNvtImage image = {};
     error = elden_nvt_image(&image, mojito_touch_firmware, mojito_touch_firmware_size);
     if (error) {
         mojitoReport("MOJITO_TOUCH firmware-preflight=%d\n", error);
-        return;
+        mojitoTouchStay(3, error);
     }
 
     c.device.context = &c;
@@ -207,11 +216,12 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                  c.device.trim[3], c.device.trim[4], c.device.trim[5],
                  c.device.pid, c.device.firmware_version, c.device.cascade,
                  c.device.stage);
-    if (error) return;
+    if (error) mojitoTouchStay(4, error);
 
     if (&native_hid_input_probe) native_hid_input_probe();
 
     unsigned frames = 0, reports = 0, invalid = 0;
+    int lastError = 0;
     elden_nvt_frame previous = {};
     bool havePrevious = false;
     bool firstPoint = false;
@@ -223,6 +233,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
         uint8_t packet[ELDEN_NVT_POINT_BYTES];
         error = elden_nvt_points(&c.device, packet);
         if (error) {
+            lastError = error;
             invalid++;
             if (invalid <= 4u) mojitoReport("MOJITO_TOUCH read-error=%d invalid=%u\n", error, invalid);
             IOSleep(8);
@@ -236,6 +247,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                                          ELDEN_TOUCH_RAW_MAX_X, ELDEN_TOUCH_RAW_MAX_Y,
                                          ELDEN_TOUCH_ROTATE, &frame);
         if (error) {
+            lastError = error;
             if (frames <= 4u || (frames % 1024u) == 0u)
                 mojitoReport("MOJITO_TOUCH decode-error=%d frames=%u\n", error, frames);
         } else {
@@ -257,9 +269,11 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                 havePrevious = true;
             }
         }
-        if (frames == 1u || (frames % 2048u) == 0u)
-            mojitoReport("MOJITO_TOUCH frames=%u invalid=%u contacts=%u hid=%u\n",
-                         frames, invalid, native_touch_count, native_touch_hid_reports);
+        if (frames == 1u || (frames % 128u) == 0u)
+            mojitoReport("MOJITO_TOUCH st=5 r=%d f=%u c=%u h=%u hs=%u hr=%d\n",
+                         lastError, frames, native_touch_count,
+                         native_touch_hid_reports, native_hid_stage,
+                         native_hid_input_results[6]);
         IOSleep(8);
     }
 }
