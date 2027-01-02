@@ -58,6 +58,14 @@ jobs:
           path: adreno-metal
           fetch-depth: 1
 
+      - name: Checkout ArmSmmu4K matching Adreno830@1a1321056f
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/ArmSmmu4K
+          ref: e923329e74f18b11e63c155e470c970ebad3b6e2
+          path: arm-smmu-4k
+          fetch-depth: 1
+
       - name: Cache 21H461 IPSW extracts
         uses: actions/cache@v4
         with:
@@ -233,9 +241,11 @@ jobs:
           PY
           TREE="$PWD/UniXNU/out/mojito/ipados-17.7.11-21H461/mojito/tree"
           mkdir -p "$TREE/drivers" "$TREE/kits/Sm8750Platform"
-          ln -sfn "$PWD/adreno830" "$TREE/drivers/Adreno830"
-          ln -sfn "$PWD/adreno-metal" "$TREE/drivers/AdrenoMetal"
-          ls -ld "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/.cache/firmware/mojito-gpu"
+          rm -rf "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/kits/ArmSmmu4K"
+          ln -s "$PWD/adreno830" "$TREE/drivers/Adreno830"
+          ln -s "$PWD/adreno-metal" "$TREE/drivers/AdrenoMetal"
+          ln -s "$PWD/arm-smmu-4k" "$TREE/kits/ArmSmmu4K"
+          ls -ld "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/kits/ArmSmmu4K" "$TREE/.cache/firmware/mojito-gpu"
 
       - name: Build main kernel (with SM8750 root-auth & lock_rw patch)
         working-directory: UniXNU
