@@ -417,6 +417,11 @@ static void appleKeyStoreProbeBlocking(void) {
 
 extern "C" {
 char mojito_cpufreq_status[96] = "off";
+char mojito_dpu_status[112] = "off";
+volatile uint32_t mojito_dpu_flips = 0;
+volatile uint32_t mojito_dpu_latch_us = 0;
+volatile uint32_t mojito_dpu_clean_us = 0;
+extern volatile uint32_t armcpu_smp_running;
 }
 
 // SM8750 (sun) ARM SCMI Performance Protocol (0x13) via CPUCP mailbox + FastChannels.
@@ -665,26 +670,33 @@ static void mojitoCpuFreqBoost(void) {
             if (mode >= 2u) {
                 uint32_t pick = (mode >= 3u) ? (count - 1u) : (((count - 1u) * 82u) / 100u);
                 if (pick >= count) pick = count - 1u;
-                const uint32_t targetCmd = opps[pick].cmdVal;
-                int setRc = -1;
-                if (haveFcSet) {
-                    scmiFcWrite(fcSet, targetCmd);
-                    setRc = 0;
-                } else {
-                    uint32_t tx[2] = {d, targetCmd};
-                    setRc = scmiPerfCall(shmem, db, token, 7u, tx, 2u, rx, 2u, rxN);
-                }
-                IODelay(2000);
                 uint32_t afterRaw = beforeRaw;
-                if (haveFcGet) {
-                    afterRaw = *fcGet.chanReg;
-                } else if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u) {
-                    afterRaw = rx[0];
+                int setRc = -1;
+                uint32_t triedCmd = opps[pick].cmdVal;
+                /* If the top turbo OPP is thermal/boost-gated by CPUCP (observed on
+                 * SM8750 P-cluster d1), step down up to 5 OPPs until frequency rises. */
+                for (uint32_t step = 0u; step < 6u && pick >= step; ++step) {
+                    const uint32_t curPick = pick - step;
+                    triedCmd = opps[curPick].cmdVal;
+                    if (haveFcSet) {
+                        scmiFcWrite(fcSet, triedCmd);
+                        setRc = 0;
+                    } else {
+                        uint32_t tx[2] = {d, triedCmd};
+                        setRc = scmiPerfCall(shmem, db, token, 7u, tx, 2u, rx, 2u, rxN);
+                    }
+                    IODelay(5000);
+                    if (haveFcGet) {
+                        afterRaw = *fcGet.chanReg;
+                    } else if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u) {
+                        afterRaw = rx[0];
+                    }
+                    afterKhz[d] = scmiLookupKhz(opps, count, afterRaw);
+                    if (afterKhz[d] > beforeKhz[d] || afterKhz[d] >= opps[curPick].freqKhz) break;
                 }
-                afterKhz[d] = scmiLookupKhz(opps, count, afterRaw);
-                report("MOJITO_CPUFREQ d%u attr=%x lvl=%u fc=%u/%u idx=%u before=%u(%u) pick=%u/%u set=%d after=%u(%u) max=%u\n",
+                report("MOJITO_CPUFREQ d%u attr=%x lvl=%u fc=%u/%u idx=%u before=%u(%u) cmd=%u set=%d after=%u(%u) max=%u\n",
                        d, domAttr, count, haveFcSet, haveFcGet, levelIdxMode,
-                       beforeRaw, beforeKhz[d], targetCmd, opps[pick].freqKhz,
+                       beforeRaw, beforeKhz[d], triedCmd,
                        setRc, afterRaw, afterKhz[d], maxKhz[d]);
             }
         }
@@ -701,9 +713,15 @@ static void mojitoCpuFreqBoost(void) {
 }
 
 static void cryptoWorker(void *, wait_result_t) {
-    mojitoCpuFreqBoost();
     softwareAesProbeBlocking();
     appleKeyStoreProbeBlocking();
+    /* Wait up to 3 s for secondary Oryon P-cores (cpu6..7) to finish PSCI
+     * bring-up before programming CPUCP FastChannels so d1 accepts boost. */
+    for (unsigned i = 0u; i < 60u && armcpu_smp_running < 7u; ++i) {
+        IOSleep(50);
+    }
+    IOSleep(100);
+    mojitoCpuFreqBoost();
     thread_terminate(current_thread());
 }
 

@@ -394,6 +394,17 @@ static __attribute__((noinline)) uint64_t mojito_fb_copy_scaled_diff(
 '''
 (OUT / 'CopyPairs.h').write_text(copy_pairs)
 
+# Stage Mojito SM8750 DPU zero-copy direct scanout headers next to CopyPairs.h.
+dpu_sources = []
+for dpu_file in ('MojitoDpuSmmu.h', 'MojitoDpuDirectScanout.h'):
+    dpu_src = next((p for p in (ROOT / 'kits/mojito' / dpu_file, ROOT / 'package' / dpu_file) if p.is_file()), None)
+    require(dpu_src, f'{dpu_file} missing under kits/mojito or package/')
+    shutil.copyfile(dpu_src, OUT / dpu_file)
+    dpu_sources.append(dpu_src)
+dpu_cpp = next((p for p in (ROOT / 'kits/mojito/MojitoDpuDirect.cpp', ROOT / 'package/MojitoDpuDirect.cpp') if p.is_file()), None)
+require(dpu_cpp, 'MojitoDpuDirect.cpp missing under kits/mojito or package/')
+dpu_sources.append(dpu_cpp)
+
 provider_path = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
 provider_text = provider_path.read_text()
 if '#include "CopyPairs.h"' not in provider_text:
@@ -510,6 +521,46 @@ if 'MOJITO_FAST_COPY_PATCH' not in provider_text:
             if(!native_legacy_copy_pixels('''
     require(copy_old in provider_text, 'provider copy/diff block missing')
     provider_text = provider_text.replace(copy_old, copy_new, 1)
+if 'MOJITO_DPU_DIRECT_PATCH' not in provider_text:
+    guard_dpu = 'extern "C" __attribute__((noreturn)) void native_legacy_backend_guard'
+    require(guard_dpu in provider_text, 'provider guard decl anchor missing')
+    dpu_decls = (
+        'extern "C" void mojito_dpu_direct_start(void); /* MOJITO_DPU_DIRECT_PATCH */\n'
+        'extern "C" void mojito_dpu_direct_stop(void);\n'
+        'extern "C" void mojito_dpu_direct_revert(const char *);\n'
+        'extern "C" bool mojito_dpu_direct_is_active(void);\n'
+        'extern "C" bool mojito_dpu_direct_try_scanout(OSObject *,IOMemoryDescriptor *,uint32_t,uint32_t,uint64_t,uint64_t);\n'
+    )
+    provider_text = provider_text.replace(guard_dpu, dpu_decls + guard_dpu, 1)
+
+    start_old = '        startVsync();startDirect();return true;'
+    start_new = '        startVsync();startDirect();mojito_dpu_direct_start();return true; /* MOJITO_DPU_DIRECT_PATCH */'
+    require(start_old in provider_text, 'provider start() anchor missing')
+    provider_text = provider_text.replace(start_old, start_new, 1)
+
+    stop_old = '    void stop(IOService *provider) override {\n        stopVsync();'
+    stop_new = '    void stop(IOService *provider) override {\n        mojito_dpu_direct_stop(); /* MOJITO_DPU_DIRECT_PATCH */\n        stopVsync();'
+    require(stop_old in provider_text, 'provider stop() anchor missing')
+    provider_text = provider_text.replace(stop_old, stop_new, 1)
+
+    blank_rev_old = '            directToBoot();\n            if(!native_legacy_fill_pixels('
+    blank_rev_new = '            directToBoot();\n            mojito_dpu_direct_revert("blank");\n            if(!native_legacy_fill_pixels('
+    require(blank_rev_old in provider_text, 'provider blank revert anchor missing')
+    provider_text = provider_text.replace(blank_rev_old, blank_rev_new, 1)
+
+    # Zero-copy DPU direct scanout fast path right before CPU IOSurface map + dcache flush.
+    map_src_old = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
+    map_src_new = '''        if(!half && mojito_dpu_direct_is_active() &&
+           native_legacy_prepare_scanout() &&
+           mojito_dpu_direct_try_scanout(surface,memory,width,height,sourceStride,allocation)) {
+            shadowValid=false;transferred=true;
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request);
+            return;
+        }
+        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'''
+    require(map_src_old in provider_text, 'provider source map anchor missing')
+    provider_text = provider_text.replace(map_src_old, map_src_new, 1)
 provider_path.write_text(provider_text)
 
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
@@ -826,6 +877,8 @@ for source_path in touch_c_sources:
 
 touch_probe_object = TOUCH_DIR / 'MojitoTouchProbe.o'
 hid_probe_object = TOUCH_DIR / 'HidInputProbe.o'
+dpu_direct_object = OUT / 'MojitoDpuDirect.o'
+compile_cpp(dpu_cpp, dpu_direct_object)
 compile_cpp(TOUCH_SRC / 'MojitoTouchProbe.cpp', touch_probe_object,
             ['-I', str(TOUCH_SRC), '-I', str(ROOT / 'drivers/QcomGeniSpi')])
 compile_cpp(TOUCH_SRC / 'HidInputProbe.cpp', hid_probe_object,
@@ -864,7 +917,7 @@ require((hid_dir / 'hid-original-bindings.o').is_file(), 'ShengHidInput original
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o',
-     OUT / 'LegacyDisplayProbe.o', touch_probe_object, hid_probe_object,
+     OUT / 'LegacyDisplayProbe.o', dpu_direct_object, touch_probe_object, hid_probe_object,
      hid_dir / 'NativeHidInput.late.o', hid_dir / 'hid-original-bindings.o',
      *touch_objects])
 
@@ -873,6 +926,7 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    *dpu_sources,
     TOUCH_SRC / 'MojitoTouchProbe.cpp',
     TOUCH_SRC / 'HidInputProbe.cpp',
     TOUCH_SRC / 'EldenTouchBoard.h',
