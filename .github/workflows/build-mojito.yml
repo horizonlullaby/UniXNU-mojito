@@ -231,6 +231,11 @@ jobs:
               assert len(data) == sz and got == want, f"{name}: len={len(data)} sha={got}"
               print(f"[OK] {name} ({sz} B, sha256={got[:16]}...)")
           PY
+          TREE="$PWD/UniXNU/out/mojito/ipados-17.7.11-21H461/mojito/tree"
+          mkdir -p "$TREE/drivers" "$TREE/kits/Sm8750Platform"
+          ln -sfn "$PWD/pagani-drivers/drivers/Adreno830" "$TREE/drivers/Adreno830"
+          ln -sfn "$PWD/adreno-metal" "$TREE/drivers/AdrenoMetal"
+          ls -ld "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/.cache/firmware/mojito-gpu"
 
       - name: Build main kernel (with SM8750 root-auth & lock_rw patch)
         working-directory: UniXNU

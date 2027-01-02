@@ -82,7 +82,7 @@ archives = [
   "component:GopFramebuffer",
   "component:AppleKeyStoreState",
   "build-gop-legacy-display.py",
-  "device:scripts/build-mojito-gpu.py",
+  "build-mojito-gpu.py",
 ]
 
 [kernel.prelink]

@@ -158,7 +158,10 @@ def main() -> None:
 
     dev_env = Path(os.environ["UNIXNU_DEVICE"]).resolve() if os.environ.get("UNIXNU_DEVICE") else None
     if not ADRENO_SRC.is_dir():
-        cands = [ROOT / "../../../../../pagani-drivers/drivers/Adreno830"]
+        cands = [
+            ROOT / "../../../../../../pagani-drivers/drivers/Adreno830",
+            ROOT / "../../../../../pagani-drivers/drivers/Adreno830",
+        ]
         if dev_env:
             cands.insert(0, dev_env.parent / "pagani-drivers/drivers/Adreno830")
         for cand in cands:
@@ -170,7 +173,10 @@ def main() -> None:
         fail(f"{ADRENO_SRC} missing; check out Adreno830 into drivers/Adreno830 before kernel build")
     metal_dst = ROOT / "drivers/AdrenoMetal"
     if not (metal_dst / "OriginalAcceleratorABI.h").is_file():
-        cands = [ROOT / "../../../../../adreno-metal"]
+        cands = [
+            ROOT / "../../../../../../adreno-metal",
+            ROOT / "../../../../../adreno-metal",
+        ]
         if dev_env:
             cands.insert(0, dev_env.parent / "adreno-metal")
         for cand in cands:
@@ -210,8 +216,11 @@ def main() -> None:
     if not args.no_firmware:
         fw_dir = args.firmware_dir
         if fw_dir is None:
-            for cand in (ROOT / ".cache/firmware/mojito-gpu",
-                         Path(os.environ.get("UNIXNU_DEVICE", "")) / ".cache/firmware/mojito-gpu"):
+            for cand in (
+                ROOT / ".cache/firmware/mojito-gpu",
+                ROOT / "../../../../../../device/.cache/firmware/mojito-gpu",
+                Path(os.environ.get("UNIXNU_DEVICE", "")) / ".cache/firmware/mojito-gpu",
+            ):
                 if cand.is_dir() and (cand / "gen80000_zap.mbn").is_file():
                     fw_dir = cand
                     break
