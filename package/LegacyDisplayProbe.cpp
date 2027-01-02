@@ -276,6 +276,16 @@ static bool videoQualified(PE_Video &video) {
     return observedVideoOk;
 }
 
+extern "C" unsigned native_legacy_gop_console_reserve_rows(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned gopConsole = 0;
+        cached = (PE_parse_boot_argn("elden-gop-console", &gopConsole,
+                                     sizeof(gopConsole)) && gopConsole) ? 360 : 0;
+    }
+    return (unsigned)cached;
+}
+
 extern "C" unsigned native_legacy_fb_cache_mode(void) {
     unsigned requested = 0;
     PE_parse_boot_argn("fbwc", &requested, sizeof(requested));

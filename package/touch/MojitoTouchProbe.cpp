@@ -87,9 +87,10 @@ static MojitoTouchContext gTouch;
 static bool gTouchStarted;
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
-static volatile unsigned gTouchStage, gTouchPoll, gTouchPts, gTouchIrq, gTouchChip;
+static volatile unsigned gTouchStage, gTouchPoll, gTouchPts, gTouchIrq, gTouchEsd, gTouchChip;
 static volatile int gTouchError, gTouchX = -1, gTouchY = -1, gTouchGpio = -1;
 static volatile bool gTouchSpiOk, gTouchFwOk;
+static volatile uint8_t gLastPkt[8], gLastCksum, gLastSum;
 static bool gTouchStatPeriodic;
 
 static const char *mojitoHidState(void) {
@@ -99,17 +100,16 @@ static const char *mojitoHidState(void) {
 }
 
 static void mojitoTouchPrintStat(void) {
-    mojitoReport("MOJITO_TOUCH stat: stage=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s gpio162=%d irq=%u poll=%u pts=%u xy=%d,%d pstage=%u trim=%02x%02x%02x%02x%02x%02x pins=%08x/%08x/%08x/%08x irqpin=%08x\n",
+    mojitoReport("MOJITO_TOUCH stat: st=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s(drv=%d,hr=%u/%d) io=%d irq=%u esd=%u poll=%u pts=%u xy=%d,%d pkt=%02x%02x%02x%02x%02x%02x%02x%02x ck=%02x sum=%02x\n",
                  gTouchStage, gTouchError, gTouchSpiOk ? "ok" : "err",
                  gTouchChip, gTouchFwOk ? "ok" : "err",
                  gTouch.device.firmware_version, gTouch.device.reset_state, gTouch.device.stage,
-                 mojitoHidState(), gTouchGpio, gTouchIrq, gTouchPoll, gTouchPts, gTouchX, gTouchY,
-                 gTouch.platform.stage,
-                 gTouch.device.trim[0], gTouch.device.trim[1], gTouch.device.trim[2],
-                 gTouch.device.trim[3], gTouch.device.trim[4], gTouch.device.trim[5],
-                 gTouch.platform.pin[0], gTouch.platform.pin[1],
-                 gTouch.platform.pin[2], gTouch.platform.pin[3],
-                 gTouch.platform.irq_pin);
+                 mojitoHidState(), native_hid_input_results[3],
+                 native_touch_hid_reports, native_hid_input_results[6],
+                 gTouchGpio, gTouchIrq, gTouchEsd, gTouchPoll, gTouchPts, gTouchX, gTouchY,
+                 gLastPkt[0], gLastPkt[1], gLastPkt[2], gLastPkt[3],
+                 gLastPkt[4], gLastPkt[5], gLastPkt[6], gLastPkt[7],
+                 gLastCksum, gLastSum);
 }
 
 static void mojitoTouchStay(unsigned stage, int error) {
@@ -304,51 +304,79 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     bool havePrevious = false;
     bool firstPoint = false;
 
+    /* Clear any stale IRQ edge latched during firmware boot before entering loop. */
+    touchWrite(&c, EldenTouchIrq, 0x0cu, 0u);
+
     for (;;) {
         gTouchPoll = gTouchPoll + 1u;
         gTouchGpio = static_cast<int>(touchRead(&c, EldenTouchIrq, 4u) & 1u);
 
-        uint8_t packet[ELDEN_NVT_POINT_BYTES];
-        error = elden_nvt_points(&c.device, packet);
-        if (error) {
-            gTouchError = error;
-            invalid++;
-            if (invalid <= 4u) mojitoReport("MOJITO_TOUCH read-error=%d invalid=%u\n", error, invalid);
-            IOSleep(8);
-            if (gTouchStatPeriodic && (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u)) mojitoTouchPrintStat();
-            continue;
-        }
-        invalid = 0;
+        bool didRead = false;
+        for (unsigned burst = 0; burst < 8u; ++burst) {
+            const uint32_t irqSt = touchRead(&c, EldenTouchIrq, 0x0cu);
+            if (!(irqSt & 1u)) {
+                /* If no hardware IRQ edge has ever fired yet, sample once per
+                 * second (every 500 x 2 ms ticks) for diagnostic visibility
+                 * without hammering SPI at 125 Hz. */
+                if (burst > 0u || gTouchIrq > 0u || (gTouchPoll != 1u && (gTouchPoll % 500u) != 0u)) break;
+            } else {
+                touchWrite(&c, EldenTouchIrq, 0x0cu, 0u);
+                gTouchIrq = gTouchIrq + 1u;
+            }
 
-        elden_nvt_frame frame = {};
-        error = elden_nvt_decode_rotated(packet, sizeof(packet),
-                                         ELDEN_TOUCH_RAW_MAX_X, ELDEN_TOUCH_RAW_MAX_Y,
-                                         ELDEN_TOUCH_ROTATE, &frame);
-        if (error) {
-            gTouchError = error;
-            if (gTouchPoll <= 4u || (gTouchPoll % 1024u) == 0u)
-                mojitoReport("MOJITO_TOUCH decode-error=%d poll=%u\n", error, gTouchPoll);
-        } else {
-            gTouchError = 0;
-            if (!firstPoint && frame.count) {
-                firstPoint = true;
-                const elden_nvt_contact &p = frame.contacts[0];
-                mojitoReport("MOJITO_TOUCH first-point count=%u id=%u raw=%u,%u norm=%u,%u\n",
-                             frame.count, p.id, p.raw_x, p.raw_y, p.x, p.y);
+            didRead = true;
+            uint8_t packet[ELDEN_NVT_POINT_BYTES];
+            error = elden_nvt_points(&c.device, packet);
+            if (error) {
+                gTouchError = error;
+                invalid++;
+                if (invalid <= 4u) mojitoReport("MOJITO_TOUCH read-error=%d invalid=%u\n", error, invalid);
+                break;
             }
-            if (frame.count) {
-                gTouchPts = gTouchPts + 1u;
-                gTouchX = frame.contacts[0].x;
-                gTouchY = frame.contacts[0].y;
+            invalid = 0;
+
+            uint8_t sum = 0;
+            for (unsigned k = 1u; k <= 65u; ++k) sum = static_cast<uint8_t>(sum + packet[k]);
+            for (unsigned k = 0u; k < 8u; ++k) gLastPkt[k] = packet[1u + k];
+            gLastCksum = packet[65];
+            gLastSum = sum;
+
+            /* Ignore NT36536 0x77 ESD/reset sentinel packets (matches ErhaiTouch). */
+            if (packet[1] == 0x77u && packet[2] == 0x77u && packet[3] == 0x77u &&
+                packet[4] == 0x77u && packet[5] == 0x77u && packet[6] == 0x77u) {
+                gTouchEsd = gTouchEsd + 1u;
+                continue;
             }
-            if (!havePrevious || !sameFrame(previous, frame)) {
-                publishFrame(frame);
-                previous = frame;
-                havePrevious = true;
+
+            elden_nvt_frame frame = {};
+            error = elden_nvt_decode_rotated(packet, sizeof(packet),
+                                             ELDEN_TOUCH_RAW_MAX_X, ELDEN_TOUCH_RAW_MAX_Y,
+                                             ELDEN_TOUCH_ROTATE, &frame);
+            if (error) {
+                gTouchError = error;
+            } else {
+                gTouchError = 0;
+                if (!firstPoint && frame.count) {
+                    firstPoint = true;
+                    const elden_nvt_contact &p = frame.contacts[0];
+                    mojitoReport("MOJITO_TOUCH first-point count=%u id=%u raw=%u,%u norm=%u,%u\n",
+                                 frame.count, p.id, p.raw_x, p.raw_y, p.x, p.y);
+                }
+                if (frame.count) {
+                    gTouchPts = gTouchPts + 1u;
+                    gTouchX = frame.contacts[0].x;
+                    gTouchY = frame.contacts[0].y;
+                }
+                if (!havePrevious || !sameFrame(previous, frame)) {
+                    publishFrame(frame);
+                    previous = frame;
+                    havePrevious = true;
+                }
             }
         }
-        if (gTouchStatPeriodic && (gTouchPoll == 1u || (gTouchPoll % 640u) == 0u)) mojitoTouchPrintStat();
-        IOSleep(8);
+        (void)didRead;
+        if (gTouchStatPeriodic && (gTouchPoll == 1u || (gTouchPoll % 1000u) == 0u)) mojitoTouchPrintStat();
+        IOSleep(2);
     }
 }
 

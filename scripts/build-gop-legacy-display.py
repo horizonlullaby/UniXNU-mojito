@@ -193,6 +193,11 @@ static inline void mojito_fb_store_pair(volatile void *destination,uint64_t a,ui
     volatile uint64_t *out=(volatile uint64_t *)destination;out[0]=a;out[1]=b;
 #endif
 }
+#ifdef __cplusplus
+extern "C" unsigned native_legacy_gop_console_reserve_rows(void);
+#else
+extern unsigned native_legacy_gop_console_reserve_rows(void);
+#endif
 static __attribute__((noinline)) int mojito_fb_copy_pairs(int writeCombine,volatile void *destination,
     uint64_t destinationBytes,uint64_t destinationStride,const void *source,
     uint64_t sourceBytes,uint64_t sourceStride,uint32_t width,uint32_t height)
@@ -200,6 +205,8 @@ static __attribute__((noinline)) int mojito_fb_copy_pairs(int writeCombine,volat
     if(!writeCombine)return -1;
     if(!native_legacy_copy_layout(destination,destinationBytes,destinationStride,
         source,sourceBytes,sourceStride,width,height))return 0;
+    uint32_t reserve=native_legacy_gop_console_reserve_rows();
+    if(reserve && height>reserve)height-=reserve;
     uintptr_t dst=(uintptr_t)destination,src=(uintptr_t)source;
     if((dst|src|destinationStride|sourceStride)&15)return -1;
     if(dst<src+sourceBytes&&src<dst+destinationBytes)return -1;

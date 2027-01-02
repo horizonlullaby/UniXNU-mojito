@@ -41,7 +41,10 @@
  *   engine[4..7] = original CFG      for GPIO48..51
  *   engine[8]    = original CFG      for GPIO162 (IRQ)
  *   engine[9..12]= original IO_OUT   for GPIO48..51
+ *   engine[13]   = original INTR_CFG for GPIO162 (IRQ)
  */
+#define TLMM_INTR_STATUS_OFFSET 0x0cu
+#define TLMM_IRQ_EDGE_NEG_RAW   0x1au /* RAW_STATUS_EN(16)|EDGE_NEG(8)|POL(2)|EN(0) */
 uint32_t elden_touch_shared_gcc_contract(void){return 2;}
 
 static uint32_t rd(EldenTouchPlatform *p,enum EldenTouchSpace space,uint32_t reg){
@@ -90,6 +93,7 @@ int elden_touch_platform_release(EldenTouchPlatform *p){
             wr(p,EldenTouchPins,base+TLMM_IN_OUT_OFFSET,p->engine[9u+i]);
             wr(p,EldenTouchPins,base+TLMM_CFG_OFFSET,p->engine[4u+i]);
         }
+        wr(p,EldenTouchIrq,TLMM_INTR_CFG_OFFSET,p->engine[13u]);
         wr(p,EldenTouchIrq,TLMM_CFG_OFFSET,p->engine[8u]);
         p->touched_pins=false;
     }
@@ -109,6 +113,7 @@ int elden_touch_platform_acquire(EldenTouchPlatform *p){
         p->pin[i]=p->engine[4u+i];
     }
     p->engine[8u]=rd(p,EldenTouchIrq,TLMM_CFG_OFFSET);
+    p->engine[13u]=rd(p,EldenTouchIrq,TLMM_INTR_CFG_OFFSET);
     p->irq_pin=p->engine[8u];
 
     p->stage=2;
@@ -148,6 +153,10 @@ int elden_touch_platform_acquire(EldenTouchPlatform *p){
        !pin_ok(p->irq_pin,false)){
         return fail(p,GENI_ERR_IO,false);
     }
+
+    /* Configure GPIO162 falling-edge raw-status latch (exact ErhaiTouch 0x1a). */
+    wr(p,EldenTouchIrq,TLMM_INTR_CFG_OFFSET,(p->engine[13u]&~0x1fu)|TLMM_IRQ_EDGE_NEG_RAW);
+    wr(p,EldenTouchIrq,TLMM_INTR_STATUS_OFFSET,0u);
 
     p->spi.info.protocol=GENI_PROTO_SPI;
     p->spi.info.geni_status=0x42425350u; /* 'BBSP' = TLMM bit-bang SPI */

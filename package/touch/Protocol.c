@@ -160,6 +160,18 @@ int elden_nvt_upload(EldenNvtDevice *d,const EldenNvtImage *supplied){
     }
     if(state[0]<0xa0||state[0]>0xaf)return EldenNvtTimeout;
     d->stage=7;if((error=elden_nvt_firmware_info(d)))return error;
+    /* Match ErhaiTouch post-boot handshake: wait 35 ms then send {0x7b, 0x00}
+     * to EVENT+0x50 and wait for ack==0 (non-fatal if firmware ignores it). */
+    d->delay_us(d->context,35000);
+    {
+        uint8_t stylus_off[2]={0x7b,0x00},ack=0xff;
+        for(unsigned attempt=0;attempt<20;attempt++){
+            if(write(d,ELDEN_NVT_EVENT+0x50,stylus_off,sizeof(stylus_off)))break;
+            d->delay_us(d->context,1000);
+            if(elden_nvt_read(d,ELDEN_NVT_EVENT+0x50,&ack,1))break;
+            if(!ack)break;
+        }
+    }
     d->ready=true;d->stage=8;return 0;
 }
 int elden_nvt_points(EldenNvtDevice *d,uint8_t out[109]){
