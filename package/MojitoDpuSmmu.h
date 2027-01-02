@@ -134,6 +134,30 @@ static inline uint64_t s1TableDesc(uint64_t pa) {
     return (pa & kOutMask) | kDescTable;
 }
 
+static inline bool idrGeometryValid(uint32_t idr0, uint32_t idr1, uint32_t idr2,
+                                    uint32_t *numSmrgOut, uint32_t *pagesOut,
+                                    uint32_t *banksOut, uint32_t *oasOut) {
+    uint32_t numSmrg = idr0 & 0xFFu;
+    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    const uint32_t banks = idr1 & 0xFFu;
+    const uint32_t oas   = (idr2 >> 4) & 0xFu;
+    // SM8750P APPS_SMMU (0x15000000): IDR0=0x4c017e84 reports 132 SMR groups
+    // (qcom_smmu_cfg_probe clamps scan to 128), and Y900 IDR1=0x80000053 sets
+    // bit 31 while keeping 4 KiB bank stride (pages=2, banks=83, verified by
+    // UFS bank 82 takeover at (2+82)*4096).
+    const bool ok = ((idr0 & kIdr0S1ts) != 0u) &&
+                    (pages > 0u) && (pages <= 128u) &&
+                    (banks > 0u) && (banks <= 128u) && (numSmrg > 0u) &&
+                    (static_cast<uint64_t>(pages + banks) * 4096ull <= kSmmuMaxBytes) &&
+                    ((idr2 & kIdr2Ptfs4k) != 0u) && (oas >= 1u);
+    if (numSmrg > 128u) numSmrg = 128u;
+    if (numSmrgOut) *numSmrgOut = numSmrg;
+    if (pagesOut)   *pagesOut   = pages;
+    if (banksOut)   *banksOut   = banks;
+    if (oasOut)     *oasOut     = oas;
+    return ok;
+}
+
 static inline bool smrCoversSid(uint32_t smr, uint32_t sid) {
     if ((smr & (1u << 31)) == 0u) return false;
     const uint32_t id = smr & 0x7FFFu;
@@ -448,17 +472,10 @@ static __attribute__((noinline)) bool initAndEnableDisplayBank(SmmuState &s, uin
     const uint32_t idr0  = rdGlobalRo(s, kRegIdr0);
     const uint32_t idr1  = rdGlobalRo(s, kRegIdr1);
     const uint32_t idr2  = rdGlobalRo(s, kRegIdr2);
-    const uint32_t numSmrg = idr0 & 0xFFu;
-    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    const uint32_t banks = idr1 & 0xFFu;
-    const uint32_t oas   = (idr2 >> 4) & 0xFu;
-
-    const bool idrOk = ((idr0 & kIdr0S1ts) != 0u) &&
-                       ((idr1 >> 31) == 0u) && (pages > 0u) && (pages <= 128u) &&
-                       (banks > 0u) && (banks <= 128u) && (numSmrg > 0u) && (numSmrg <= 128u) &&
-                       (static_cast<uint64_t>(pages + banks) * 4096ull <= kSmmuMaxBytes) &&
-                       ((idr2 & kIdr2Ptfs4k) != 0u) && (oas >= 1u);
+    uint32_t numSmrg = 0u, pages = 0u, banks = 0u, oas = 0u;
+    const bool idrOk = idrGeometryValid(idr0, idr1, idr2, &numSmrg, &pages, &banks, &oas);
     if (!idrOk) {
+        IOLog("MOJITO_DPU_SMMU idr_fail idr0=0x%08x idr1=0x%08x idr2=0x%08x\n", idr0, idr1, idr2);
         if (errOut) *errOut = "idr";
         teardown(s);
         return false;
