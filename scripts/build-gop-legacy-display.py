@@ -179,59 +179,217 @@ for i in range(168, 358):
 header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
-# Paired-store copy for the write-combined GOP mapping. This is the v95/v104
-# mechanism: only active when the framebuffer mapping carries the
-# write-combine cache option; otherwise the provider keeps its original copy.
+# Paired non-temporal WC copy + dirty-block diff + optional 2x2 integer scaler.
+# Supports both 1:1 (3840x2560) and 2x2 integer upscale (1920x1280 -> 3840x2560)
+# with 64-byte write-combining stnp bursts and L2-cached shadow diff skipping.
 copy_pairs = r'''/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #pragma once
 /* Include NativeLegacyRequest.h first: retain its established bounds rules. */
-static inline void mojito_fb_store_pair(volatile void *destination,uint64_t a,uint64_t b)
+static inline void mojito_fb_store_pair_nt(volatile void *destination,uint64_t a,uint64_t b)
 {
 #if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile("stp %x0, %x1, [%2]"::"r"(a),"r"(b),"r"(destination):"memory");
+    __asm__ volatile("stnp %x0, %x1, [%2]"::"r"(a),"r"(b),"r"(destination):"memory");
 #else
     volatile uint64_t *out=(volatile uint64_t *)destination;out[0]=a;out[1]=b;
 #endif
 }
 #ifdef __cplusplus
-extern "C" unsigned native_legacy_gop_console_reserve_rows(void);
-#else
-extern unsigned native_legacy_gop_console_reserve_rows(void);
+extern "C" {
 #endif
-static __attribute__((noinline)) int mojito_fb_copy_pairs(int writeCombine,volatile void *destination,
-    uint64_t destinationBytes,uint64_t destinationStride,const void *source,
-    uint64_t sourceBytes,uint64_t sourceStride,uint32_t width,uint32_t height)
+unsigned native_legacy_gop_console_reserve_rows(void);
+unsigned mojito_fb_scale_factor(void);
+#ifdef __cplusplus
+}
+#endif
+static inline uint32_t mojito_fb_effective_scale(uint64_t vw,uint64_t vh)
 {
-    if(!writeCombine)return -1;
-    if(!native_legacy_copy_layout(destination,destinationBytes,destinationStride,
-        source,sourceBytes,sourceStride,width,height))return 0;
-    uint32_t reserve=native_legacy_gop_console_reserve_rows();
-    if(reserve && height>reserve)height-=reserve;
+    unsigned s=mojito_fb_scale_factor();
+    return (s==2u && (vw&1ULL)==0ULL && (vh&1ULL)==0ULL)?2u:1u;
+}
+static __attribute__((noinline)) uint64_t mojito_fb_copy_scaled_diff(
+    int writeCombine,uint32_t scale,
+    volatile void *destination,uint64_t destinationBytes,uint64_t destinationStride,
+    uint32_t dstW,uint32_t dstH,
+    const void *source,uint64_t sourceBytes,uint64_t sourceStride,
+    uint32_t srcW,uint32_t srcH,
+    void *shadow,int shadowValid)
+{
+    if(scale!=1u && scale!=2u)return UINT64_MAX;
+    if((uint64_t)srcW*scale!=dstW || (uint64_t)srcH*scale!=dstH)return UINT64_MAX;
     uintptr_t dst=(uintptr_t)destination,src=(uintptr_t)source;
-    if((dst|src|destinationStride|sourceStride)&15)return -1;
-    if(dst<src+sourceBytes&&src<dst+destinationBytes)return -1;
-    const uint64_t rowBytes=(uint64_t)width*4;
-    for(uint32_t row=0;row<height;row++){
-        volatile unsigned char *out=(volatile unsigned char *)(dst+row*destinationStride);
-        const unsigned char *in=(const unsigned char *)(src+row*sourceStride);
-        uint64_t offset=0;
-        for(;offset+64<=rowBytes;offset+=64){
-            for(unsigned pair=0;pair<4;pair++){
-                uint64_t a,b;uint64_t at=offset+pair*16;
-                __builtin_memcpy(&a,in+at,8);__builtin_memcpy(&b,in+at+8,8);
-                mojito_fb_store_pair(out+at,a,b);
+    if(!dst || !src || (dst&3) || (destinationStride&3))return UINT64_MAX;
+    if(!native_legacy_surface_bounds(dstW,dstH,destinationStride,destinationBytes,destinationBytes))return UINT64_MAX;
+    if(!native_legacy_surface_bounds(srcW,srcH,sourceStride,sourceBytes,sourceBytes))return UINT64_MAX;
+    if(destinationBytes>UINTPTR_MAX || sourceBytes>UINTPTR_MAX ||
+       dst>UINTPTR_MAX-destinationBytes || src>UINTPTR_MAX-sourceBytes)return UINT64_MAX;
+    if(dst<src+sourceBytes && src<dst+destinationBytes)return UINT64_MAX;
+
+    uint32_t copySrcH=srcH;
+    const uint32_t reserve=native_legacy_gop_console_reserve_rows();
+    if(reserve) {
+        uint32_t resSrc=(scale==2u)?((reserve+1u)/2u):reserve;
+        if(copySrcH>resSrc)copySrcH-=resSrc;
+    }
+
+    const int canPairs=writeCombine && !((dst|src|destinationStride|sourceStride)&15);
+    const int useShadow=(shadow!=0) && !((uintptr_t)shadow&7) && ((srcW&1u)==0u);
+    const uint64_t rowBytes=(uint64_t)srcW*4u;
+    uint64_t stored=0;
+
+    if(scale==1u) {
+        for(uint32_t row=0;row<copySrcH;++row) {
+            volatile unsigned char *out=(volatile unsigned char *)(dst+(uint64_t)row*destinationStride);
+            const unsigned char *in=(const unsigned char *)(src+(uint64_t)row*sourceStride);
+            uint64_t *old=useShadow?(uint64_t *)((unsigned char *)shadow+(uint64_t)row*rowBytes):0;
+            uint64_t offset=0;
+            if(canPairs) {
+                for(;offset+64<=rowBytes;offset+=64) {
+                    uint64_t s0,s1,s2,s3,s4,s5,s6,s7;
+                    __builtin_memcpy(&s0,in+offset,8);__builtin_memcpy(&s1,in+offset+8,8);
+                    __builtin_memcpy(&s2,in+offset+16,8);__builtin_memcpy(&s3,in+offset+24,8);
+                    __builtin_memcpy(&s4,in+offset+32,8);__builtin_memcpy(&s5,in+offset+40,8);
+                    __builtin_memcpy(&s6,in+offset+48,8);__builtin_memcpy(&s7,in+offset+56,8);
+                    if(old) {
+                        if(shadowValid && !((s0^old[0])|(s1^old[1])|(s2^old[2])|(s3^old[3])|
+                                            (s4^old[4])|(s5^old[5])|(s6^old[6])|(s7^old[7]))) {
+                            old+=8;continue;
+                        }
+                        old[0]=s0;old[1]=s1;old[2]=s2;old[3]=s3;
+                        old[4]=s4;old[5]=s5;old[6]=s6;old[7]=s7;
+                        old+=8;
+                    }
+                    mojito_fb_store_pair_nt(out+offset,s0,s1);
+                    mojito_fb_store_pair_nt(out+offset+16,s2,s3);
+                    mojito_fb_store_pair_nt(out+offset+32,s4,s5);
+                    mojito_fb_store_pair_nt(out+offset+48,s6,s7);
+                    stored+=64;
+                }
+                for(;offset+16<=rowBytes;offset+=16) {
+                    uint64_t a,b;
+                    __builtin_memcpy(&a,in+offset,8);__builtin_memcpy(&b,in+offset+8,8);
+                    if(old) {
+                        if(shadowValid && !((a^old[0])|(b^old[1]))){old+=2;continue;}
+                        old[0]=a;old[1]=b;old+=2;
+                    }
+                    mojito_fb_store_pair_nt(out+offset,a,b);
+                    stored+=16;
+                }
+            } else {
+                const int wide=!((dst|destinationStride)&7);
+                for(;wide && offset+64<=rowBytes;offset+=64) {
+                    uint64_t s[8];
+                    __builtin_memcpy(s,in+offset,64);
+                    if(old) {
+                        if(shadowValid && !((s[0]^old[0])|(s[1]^old[1])|(s[2]^old[2])|(s[3]^old[3])|
+                                            (s[4]^old[4])|(s[5]^old[5])|(s[6]^old[6])|(s[7]^old[7]))) {
+                            old+=8;continue;
+                        }
+                        for(unsigned k=0;k<8;++k)old[k]=s[k];
+                        old+=8;
+                    }
+                    volatile uint64_t *o64=(volatile uint64_t *)(out+offset);
+                    for(unsigned k=0;k<8;++k)o64[k]=s[k];
+                    stored+=64;
+                }
+            }
+            for(;offset+8<=rowBytes;offset+=8) {
+                uint64_t v;__builtin_memcpy(&v,in+offset,8);
+                if(old) {
+                    if(shadowValid && v==old[0]){old+=1;continue;}
+                    old[0]=v;old+=1;
+                }
+                if(!((dst|destinationStride)&7)) {
+                    *(volatile uint64_t *)(out+offset)=v;
+                } else {
+                    *(volatile uint32_t *)(out+offset)=(uint32_t)v;
+                    *(volatile uint32_t *)(out+offset+4)=(uint32_t)(v>>32);
+                }
+                stored+=8;
+            }
+            for(;offset<rowBytes;offset+=4) {
+                uint32_t pixel;__builtin_memcpy(&pixel,in+offset,4);
+                *(volatile uint32_t *)(out+offset)=pixel;
+                stored+=4;
             }
         }
-        for(;offset+16<=rowBytes;offset+=16){
-            uint64_t a,b;__builtin_memcpy(&a,in+offset,8);__builtin_memcpy(&b,in+offset+8,8);
-            mojito_fb_store_pair(out+offset,a,b);
+        return stored;
+    }
+
+    /* scale == 2: exact 2x2 integer pixel doubling (e.g. 1920x1280 -> 3840x2560). */
+    for(uint32_t row=0;row<copySrcH;++row) {
+        volatile unsigned char *out0=(volatile unsigned char *)(dst+(uint64_t)(row*2u)*destinationStride);
+        volatile unsigned char *out1=(volatile unsigned char *)(dst+(uint64_t)(row*2u+1u)*destinationStride);
+        const unsigned char *in=(const unsigned char *)(src+(uint64_t)row*sourceStride);
+        uint64_t *old=useShadow?(uint64_t *)((unsigned char *)shadow+(uint64_t)row*rowBytes):0;
+        uint64_t offset=0;
+        if(canPairs) {
+            for(;offset+32<=rowBytes;offset+=32) {
+                uint64_t p01,p23,p45,p67;
+                __builtin_memcpy(&p01,in+offset,8);__builtin_memcpy(&p23,in+offset+8,8);
+                __builtin_memcpy(&p45,in+offset+16,8);__builtin_memcpy(&p67,in+offset+24,8);
+                if(old) {
+                    if(shadowValid && !((p01^old[0])|(p23^old[1])|(p45^old[2])|(p67^old[3]))) {
+                        old+=4;continue;
+                    }
+                    old[0]=p01;old[1]=p23;old[2]=p45;old[3]=p67;
+                    old+=4;
+                }
+                uint64_t a0=(uint32_t)p01,d0=a0|(a0<<32);
+                uint64_t a1=(uint32_t)(p01>>32),d1=a1|(a1<<32);
+                uint64_t a2=(uint32_t)p23,d2=a2|(a2<<32);
+                uint64_t a3=(uint32_t)(p23>>32),d3=a3|(a3<<32);
+                uint64_t a4=(uint32_t)p45,d4=a4|(a4<<32);
+                uint64_t a5=(uint32_t)(p45>>32),d5=a5|(a5<<32);
+                uint64_t a6=(uint32_t)p67,d6=a6|(a6<<32);
+                uint64_t a7=(uint32_t)(p67>>32),d7=a7|(a7<<32);
+                uint64_t oo=offset*2u;
+                mojito_fb_store_pair_nt(out0+oo,d0,d1);
+                mojito_fb_store_pair_nt(out0+oo+16,d2,d3);
+                mojito_fb_store_pair_nt(out0+oo+32,d4,d5);
+                mojito_fb_store_pair_nt(out0+oo+48,d6,d7);
+                mojito_fb_store_pair_nt(out1+oo,d0,d1);
+                mojito_fb_store_pair_nt(out1+oo+16,d2,d3);
+                mojito_fb_store_pair_nt(out1+oo+32,d4,d5);
+                mojito_fb_store_pair_nt(out1+oo+48,d6,d7);
+                stored+=128;
+            }
+            for(;offset+8<=rowBytes;offset+=8) {
+                uint64_t p01;__builtin_memcpy(&p01,in+offset,8);
+                if(old) {
+                    if(shadowValid && p01==old[0]){old+=1;continue;}
+                    old[0]=p01;old+=1;
+                }
+                uint64_t a0=(uint32_t)p01,d0=a0|(a0<<32);
+                uint64_t a1=(uint32_t)(p01>>32),d1=a1|(a1<<32);
+                uint64_t oo=offset*2u;
+                mojito_fb_store_pair_nt(out0+oo,d0,d1);
+                mojito_fb_store_pair_nt(out1+oo,d0,d1);
+                stored+=32;
+            }
+        } else {
+            for(;offset+8<=rowBytes;offset+=8) {
+                uint64_t p01;__builtin_memcpy(&p01,in+offset,8);
+                if(old) {
+                    if(shadowValid && p01==old[0]){old+=1;continue;}
+                    old[0]=p01;old+=1;
+                }
+                uint32_t p0=(uint32_t)p01,p1=(uint32_t)(p01>>32);
+                volatile uint32_t *o0=(volatile uint32_t *)(out0+offset*2u);
+                volatile uint32_t *o1=(volatile uint32_t *)(out1+offset*2u);
+                o0[0]=p0;o0[1]=p0;o0[2]=p1;o0[3]=p1;
+                o1[0]=p0;o1[1]=p0;o1[2]=p1;o1[3]=p1;
+                stored+=32;
+            }
         }
-        for(;offset<rowBytes;offset+=4){
-            uint32_t pixel;__builtin_memcpy(&pixel,in+offset,4);
-            *(volatile uint32_t *)(out+offset)=pixel;
+        for(;offset<rowBytes;offset+=4) {
+            uint32_t p0;__builtin_memcpy(&p0,in+offset,4);
+            volatile uint32_t *o0=(volatile uint32_t *)(out0+offset*2u);
+            volatile uint32_t *o1=(volatile uint32_t *)(out1+offset*2u);
+            o0[0]=p0;o0[1]=p0;o1[0]=p0;o1[1]=p0;
+            stored+=16;
         }
     }
-    return 1;
+    return stored;
 }
 '''
 (OUT / 'CopyPairs.h').write_text(copy_pairs)
@@ -255,22 +413,102 @@ if 'MOJITO_FBWC_PATCH' not in provider_text:
                '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,cache==2?kIOMapWriteCombineCache:kIOMapInhibitCache);')
     require(map_old in provider_text, 'provider mapping line missing')
     provider_text = provider_text.replace(map_old, map_new, 1)
-if 'mojito_fb_copy_pairs(' not in provider_text:
-    copy_old = '''        if(stored==UINT64_MAX) {
+if 'MOJITO_FBSCALE_PATCH' not in provider_text:
+    hw_old = '''            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            valid=width==video.v_width && height==video.v_height;'''
+    hw_new = '''            /* MOJITO_FBSCALE_PATCH: optional 2x2 integer half-res render surface */
+            const uint32_t fbScale=mojito_fb_effective_scale(video.v_width,video.v_height);
+            const uint32_t logicalW=(uint32_t)video.v_width/fbScale;
+            const uint32_t logicalH=(uint32_t)video.v_height/fbScale;
+            installBootDimensions(logicalW,logicalH);
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            valid=width==logicalW && height==logicalH;'''
+    require(hw_old in provider_text, 'provider startHardware dimensions block missing')
+    provider_text = provider_text.replace(hw_old, hw_new, 1)
+if 'MOJITO_BLANK_SCALE_PATCH' not in provider_text:
+    blank_old = '''            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+            }
+            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            directToBoot();
+            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {'''
+    blank_new = '''            /* MOJITO_BLANK_SCALE_PATCH */
+            if(PE_current_console(&blank)) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+            }
+            const uint32_t bScale=mojito_fb_effective_scale(blank.v_width,blank.v_height);
+            if(blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+               blank.v_width!=(uint64_t)bw*bScale || blank.v_height!=(uint64_t)bh*bScale || blank.v_depth!=32 || blank.v_rotate ||
+               !native_legacy_surface_bounds((uint32_t)blank.v_width,(uint32_t)blank.v_height,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+            }
+            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            directToBoot();
+            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),blank.v_rowBytes,(uint32_t)blank.v_width,(uint32_t)blank.v_height,0xff000000U)) {'''
+    require(blank_old in provider_text, 'provider blank swap block missing')
+    provider_text = provider_text.replace(blank_old, blank_new, 1)
+if 'MOJITO_KICK_SCALE_PATCH' not in provider_text:
+    kick_old = '''           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {'''
+    kick_new = '''           /* MOJITO_KICK_SCALE_PATCH */
+           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_width!=(uint64_t)width*mojito_fb_effective_scale(video.v_width,video.v_height) ||
+           video.v_height!=(uint64_t)height*mojito_fb_effective_scale(video.v_width,video.v_height) ||
+           video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds((uint32_t)video.v_width,(uint32_t)video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {'''
+    require(kick_old in provider_text, 'provider kickOnce video bounds block missing')
+    provider_text = provider_text.replace(kick_old, kick_new, 1)
+if 'MOJITO_FAST_COPY_PATCH' not in provider_text:
+    copy_old = '''        uint64_t stored=UINT64_MAX;
+        {
+            // Store only what changed since the previous frame (the scanout memory is slow device memory).
+            uint64_t need=(uint64_t)width*height*4;
+            // Differential copy is opt-in (sheng-fb-diff=1): on hardware it reads the whole source every frame and was not faster
+            // than the plain copy (143-285 ms per swap either way), and the first boots with it were followed by an unresponsive
+            // lock screen that disappeared with the plain copy (int-005).
+            static int diffOff=-1;
+            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-diff",&v,sizeof v);diffOff=(v!=1);}
+            if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
+            if(!diffOff && shadow && shadowBytes>=need)
+                stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+                    source->getLength(),sourceStride,width,height,shadow,shadowValid);
+            if(stored!=UINT64_MAX)shadowValid=true;
+        }
+        if(stored==UINT64_MAX) {
             shadowValid=false;
             if(!native_legacy_copy_pixels('''
-    copy_new = '''        if(stored==UINT64_MAX) {
-            shadowValid=false;
-            /* MOJITO_PAIR_COPY: paired stores only on the qualified WC mapping. */
-            int pairCopied=mojito_fb_copy_pairs((bootMapping->getMapOptions()&kIOMapCacheMask)==kIOMapWriteCombineCache,
-                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
-                source->getLength(),sourceStride,width,height);
-            if(pairCopied==0) {
-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+    copy_new = '''        uint64_t stored=UINT64_MAX;
+        {
+            /* MOJITO_FAST_COPY_PATCH: unified stnp WC dirty-block diff + 1x/2x2 integer scaler */
+            const uint32_t fbScale=mojito_fb_effective_scale(video.v_width,video.v_height);
+            const int wc=(bootMapping->getMapOptions()&kIOMapCacheMask)==kIOMapWriteCombineCache;
+            const uint64_t need=(uint64_t)width*height*4;
+            static int diffOff=-1;
+            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-diff",&v,sizeof v);diffOff=(v!=1);}
+            if(!diffOff && !shadow && need<=(64ull<<20)){
+                shadow=IOMallocAligned((vm_size_t)need,16384);
+                if(shadow){shadowBytes=need;shadowValid=false;}
             }
-            if(pairCopied<0 && !native_legacy_copy_pixels('''
-    require(copy_old in provider_text, 'provider plain copy block missing')
+            void *useShadow=(!diffOff && shadow && shadowBytes>=need)?shadow:nullptr;
+            stored=mojito_fb_copy_scaled_diff(wc,fbScale,
+                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),video.v_rowBytes,(uint32_t)video.v_width,(uint32_t)video.v_height,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),
+                source->getLength(),sourceStride,width,height,
+                useShadow,useShadow?shadowValid:0);
+            if(stored!=UINT64_MAX)shadowValid=(useShadow!=nullptr);
+        }
+        if(stored==UINT64_MAX) {
+            shadowValid=false;
+            if(!native_legacy_copy_pixels('''
+    require(copy_old in provider_text, 'provider copy/diff block missing')
     provider_text = provider_text.replace(copy_old, copy_new, 1)
 provider_path.write_text(provider_text)
 

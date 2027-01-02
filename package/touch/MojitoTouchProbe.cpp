@@ -39,6 +39,7 @@ extern volatile uint32_t native_hid_stage;
 extern volatile int native_hid_input_results[8];
 extern volatile uint32_t armcpu_smp_running;
 extern char mojito_cpufreq_status[96];
+extern volatile uint32_t mojito_fb_frames, mojito_fb_last_us, mojito_fb_last_kb, mojito_fb_scale_active;
 }
 
 extern "C" {
@@ -101,14 +102,16 @@ static const char *mojitoHidState(void) {
 }
 
 static void mojitoTouchPrintStat(void) {
-    mojitoReport("MOJITO_TOUCH stat: st=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s(drv=%d,hr=%u/%d) io=%d irq=%u esd=%u pts=%u xy=%d,%d smp=%u cf=[%s]\n",
+    mojitoReport("MOJITO_TOUCH stat: st=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s(drv=%d,hr=%u/%d) io=%d irq=%u pts=%u xy=%d,%d smp=%u cf=[%s] fb=%ux/%uf/%uus/%uK\n",
                  gTouchStage, gTouchError, gTouchSpiOk ? "ok" : "err",
                  gTouchChip, gTouchFwOk ? "ok" : "err",
                  gTouch.device.firmware_version, gTouch.device.reset_state, gTouch.device.stage,
                  mojitoHidState(), native_hid_input_results[3],
                  native_touch_hid_reports, native_hid_input_results[6],
-                 gTouchGpio, gTouchIrq, gTouchEsd, gTouchPts, gTouchX, gTouchY,
-                 armcpu_smp_running, mojito_cpufreq_status);
+                 gTouchGpio, gTouchIrq, gTouchPts, gTouchX, gTouchY,
+                 armcpu_smp_running, mojito_cpufreq_status,
+                 mojito_fb_scale_active, mojito_fb_frames,
+                 mojito_fb_last_us, mojito_fb_last_kb);
 }
 
 static void mojitoTouchStay(unsigned stage, int error) {

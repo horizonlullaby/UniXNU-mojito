@@ -23,6 +23,7 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <kern/clock.h>
 #include <sys/systm.h>
 #include <stdarg.h>
 
@@ -118,9 +119,14 @@ static bool publishOrMatchWord(IORegistryEntry *entry, const char *key,
     if (previous) {
         OSData *data = OSDynamicCast(OSData, previous);
         uint32_t word = 0;
-        if (!data || data->getLength() != sizeof(word)) return false;
-        memcpy(&word, data->getBytesNoCopy(), sizeof(word));
-        return word == value;
+        if (data && data->getLength() == sizeof(word)) {
+            memcpy(&word, data->getBytesNoCopy(), sizeof(word));
+            if (word == value) return true;
+        }
+        OSData *replacement = OSData::withBytes(&value, sizeof(value));
+        bool result = replacement && entry->setProperty(key, replacement);
+        OSSafeReleaseNULL(replacement);
+        return result;
     }
     OSData *data = OSData::withBytes(&value, sizeof(value));
     bool result = data && entry->setProperty(key, data);
@@ -274,6 +280,23 @@ static bool videoQualified(PE_Video &video) {
            (uint64_t)video.v_rowBytes >= (uint64_t)video.v_width * 4 &&
            (uint64_t)video.v_rowBytes <= (~0ULL / (uint64_t)video.v_height);
     return observedVideoOk;
+}
+
+extern "C" unsigned mojito_fb_scale_factor(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 1;
+        PE_parse_boot_argn("mojito-fb-scale", &v, sizeof(v));
+        cached = (v == 2u) ? 2 : 1;
+    }
+    return (unsigned)cached;
+}
+
+extern "C" {
+volatile uint32_t mojito_fb_frames = 0;
+volatile uint32_t mojito_fb_last_us = 0;
+volatile uint32_t mojito_fb_last_kb = 0;
+volatile uint32_t mojito_fb_scale_active = 1;
 }
 
 extern "C" unsigned native_legacy_gop_console_reserve_rows(void) {
@@ -785,8 +808,14 @@ bool native_legacy_gop_mapping_observed(IOService *display,
                                         IOMemoryMap *mapping,
                                         uint32_t width, uint32_t height) {
     PE_Video video = {};
-    bool good = display == activeDisplay && mapping && videoQualified(video) &&
-        width == video.v_width && height == video.v_height &&
+    bool videoOk = videoQualified(video);
+    unsigned reqScale = mojito_fb_scale_factor();
+    unsigned effScale = (reqScale == 2u && (video.v_width & 1ULL) == 0ULL &&
+                         (video.v_height & 1ULL) == 0ULL) ? 2u : 1u;
+    mojito_fb_scale_active = effScale;
+    bool good = display == activeDisplay && mapping && videoOk &&
+        (uint64_t)width * effScale == video.v_width &&
+        (uint64_t)height * effScale == video.v_height &&
         mapping->getVirtualAddress() != 0 &&
         mapping->getPhysicalAddress() == video.v_baseAddr &&
         mapping->getLength() >=
@@ -1002,9 +1031,17 @@ void native_legacy_transfer_observed(IOReturn status, const void *,
 }
 
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    __atomic_add_fetch(&mojito_fb_frames, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&mojito_fb_last_us, (uint32_t)(ns / 1000ULL),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&mojito_fb_last_kb, (uint32_t)(bytes >> 10),
+                     __ATOMIC_RELAXED);
     if (transfers < 3) {
-        report("MOJITO_DISPLAY CPU copy bytes=%llu ticks=%llu\n",
-               (unsigned long long)bytes, (unsigned long long)ticks);
+        report("MOJITO_DISPLAY CPU copy bytes=%llu ticks=%llu us=%llu\n",
+               (unsigned long long)bytes, (unsigned long long)ticks,
+               (unsigned long long)(ns / 1000ULL));
     }
 }
 
