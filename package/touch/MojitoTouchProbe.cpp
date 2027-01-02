@@ -37,6 +37,8 @@ extern const uint32_t mojito_touch_firmware_size;
 extern void native_hid_input_probe(void);
 extern volatile uint32_t native_hid_stage;
 extern volatile int native_hid_input_results[8];
+extern volatile uint32_t armcpu_smp_running;
+extern char mojito_cpufreq_status[96];
 }
 
 extern "C" {
@@ -90,7 +92,6 @@ static void *gTouchSinkContext;
 static volatile unsigned gTouchStage, gTouchPoll, gTouchPts, gTouchIrq, gTouchEsd, gTouchChip;
 static volatile int gTouchError, gTouchX = -1, gTouchY = -1, gTouchGpio = -1;
 static volatile bool gTouchSpiOk, gTouchFwOk;
-static volatile uint8_t gLastPkt[8], gLastCksum, gLastSum;
 static bool gTouchStatPeriodic;
 
 static const char *mojitoHidState(void) {
@@ -100,16 +101,14 @@ static const char *mojitoHidState(void) {
 }
 
 static void mojitoTouchPrintStat(void) {
-    mojitoReport("MOJITO_TOUCH stat: st=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s(drv=%d,hr=%u/%d) io=%d irq=%u esd=%u poll=%u pts=%u xy=%d,%d pkt=%02x%02x%02x%02x%02x%02x%02x%02x ck=%02x sum=%02x\n",
+    mojitoReport("MOJITO_TOUCH stat: st=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s(drv=%d,hr=%u/%d) io=%d irq=%u esd=%u pts=%u xy=%d,%d smp=%u cf=[%s]\n",
                  gTouchStage, gTouchError, gTouchSpiOk ? "ok" : "err",
                  gTouchChip, gTouchFwOk ? "ok" : "err",
                  gTouch.device.firmware_version, gTouch.device.reset_state, gTouch.device.stage,
                  mojitoHidState(), native_hid_input_results[3],
                  native_touch_hid_reports, native_hid_input_results[6],
-                 gTouchGpio, gTouchIrq, gTouchEsd, gTouchPoll, gTouchPts, gTouchX, gTouchY,
-                 gLastPkt[0], gLastPkt[1], gLastPkt[2], gLastPkt[3],
-                 gLastPkt[4], gLastPkt[5], gLastPkt[6], gLastPkt[7],
-                 gLastCksum, gLastSum);
+                 gTouchGpio, gTouchIrq, gTouchEsd, gTouchPts, gTouchX, gTouchY,
+                 armcpu_smp_running, mojito_cpufreq_status);
 }
 
 static void mojitoTouchStay(unsigned stage, int error) {
@@ -334,12 +333,6 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
                 break;
             }
             invalid = 0;
-
-            uint8_t sum = 0;
-            for (unsigned k = 1u; k <= 65u; ++k) sum = static_cast<uint8_t>(sum + packet[k]);
-            for (unsigned k = 0u; k < 8u; ++k) gLastPkt[k] = packet[1u + k];
-            gLastCksum = packet[65];
-            gLastSum = sum;
 
             /* Ignore NT36536 0x77 ESD/reset sentinel packets (matches ErhaiTouch). */
             if (packet[1] == 0x77u && packet[2] == 0x77u && packet[3] == 0x77u &&

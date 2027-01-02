@@ -59,7 +59,14 @@
 	};
 };
 
-// M1 first boot starts single-core; raise to 8 cores in M1.5/M2.
-// Note: UniXNU-sm8750-common's sm8750.dtsi defines &ufs / &ufsphy (disabled by
-// default, matching piano.dts); ShengUfs addresses SM8750 UFS MMIO directly.
-&cpu0 { status = "okay"; };
+// All 8 SM8750P Oryon cores (matching live Y900 FDT MPIDRs 0x0..0x500, 0x10000,
+// 0x10100 and piano.dts): 6x 3.53 GHz cluster E + 2x 4.32 GHz cluster P.
+// Enabling >1 CPU causes devicetree.py to also emit /psci (method = "smc").
+&cpu0 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu1 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu2 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu3 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu4 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu5 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu6 { unixnu,cluster-type = "P"; status = "okay"; };
+&cpu7 { unixnu,cluster-type = "P"; status = "okay"; };

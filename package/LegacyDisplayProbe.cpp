@@ -392,7 +392,137 @@ static void appleKeyStoreProbeBlocking(void) {
     service->release();
 }
 
+extern "C" {
+char mojito_cpufreq_status[96] = "off";
+}
+
+// SM8750 (sun) ARM SCMI Performance Protocol (0x13) via CPUCP mailbox.
+// Verified against Y900 live FDT and Y900 BOOT.BIN PianoThermal:
+//   scmi-shmem@0 = 0x17b4e000 (polling channel, status @ +0x04, flags @ +0x10,
+//                              len @ +0x14, hdr @ +0x18, payload @ +0x1c)
+//   cpucp-v2 TX  = 0x17830000 (doorbell write 1 @ +0x104)
+// Gated by boot-arg mojito-cpufreq=<0|1|2|3>:
+//   0 = disabled, 1 = read-only query, 2 = boost ~82% max, 3 = boost 100% max.
+static int scmiPerfCall(volatile uint32_t *shmem, volatile uint32_t *doorbell,
+                        uint32_t &token, uint32_t msgId,
+                        const uint32_t *txWords, uint32_t txCount,
+                        uint32_t *rxWords, uint32_t rxCap, uint32_t &rxOut) {
+    rxOut = 0;
+    uint32_t waitUs = 0;
+    while ((shmem[1] & 1u) == 0u) {
+        if (waitUs >= 5000u) return -100;
+        IODelay(10);
+        waitUs += 10u;
+    }
+    const uint32_t seq = (token++) & 0x3ffu;
+    const uint32_t hdr = (seq << 18) | (0x13u << 10) | (msgId & 0xffu);
+    shmem[1] = 0u; /* channel busy */
+    shmem[4] = 0u; /* flags = polling */
+    shmem[5] = 4u + txCount * 4u;
+    shmem[6] = hdr;
+    for (uint32_t i = 0; i < txCount; ++i) shmem[7u + i] = txWords[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    doorbell[0x104u / 4u] = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    waitUs = 0;
+    while ((shmem[1] & 1u) == 0u) {
+        if (waitUs >= 10000u) return -101;
+        IODelay(10);
+        waitUs += 10u;
+    }
+    if (shmem[1] & 2u) return -102; /* channel error */
+    if (shmem[6] != hdr) return -103;
+    const uint32_t len = shmem[5];
+    if (len < 8u) return -104;
+    const int32_t status = static_cast<int32_t>(shmem[7]);
+    uint32_t words = (len - 8u) / 4u;
+    if (words > rxCap) words = rxCap;
+    for (uint32_t i = 0; i < words; ++i) rxWords[i] = shmem[8u + i];
+    rxOut = words;
+    return status;
+}
+
+static void mojitoCpuFreqBoost(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("mojito-cpufreq", &mode, sizeof(mode)) || mode == 0u) return;
+
+    IODeviceMemory *shmMem = IODeviceMemory::withRange(0x17b4e000ULL, 0x1000ULL);
+    IODeviceMemory *dbMem = IODeviceMemory::withRange(0x17830000ULL, 0x1000ULL);
+    IOMemoryMap *shmMap = shmMem ? shmMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(shmMem);
+    OSSafeReleaseNULL(dbMem);
+    if (!shmMap || !dbMap) {
+        snprintf(mojito_cpufreq_status, sizeof(mojito_cpufreq_status), "map-err");
+        OSSafeReleaseNULL(shmMap);
+        OSSafeReleaseNULL(dbMap);
+        return;
+    }
+
+    volatile uint32_t *shmem = reinterpret_cast<volatile uint32_t *>(shmMap->getVirtualAddress());
+    volatile uint32_t *db = reinterpret_cast<volatile uint32_t *>(dbMap->getVirtualAddress());
+    uint32_t token = 1, rx[120], rxN = 0;
+    int rc = scmiPerfCall(shmem, db, token, 0u, nullptr, 0u, rx, 4u, rxN);
+    if (rc != 0 || rxN < 1u) {
+        snprintf(mojito_cpufreq_status, sizeof(mojito_cpufreq_status), "ver-err:%d", rc);
+        report("MOJITO_CPUFREQ SCMI version failed rc=%d\n", rc);
+        OSSafeReleaseNULL(shmMap);
+        OSSafeReleaseNULL(dbMap);
+        return;
+    }
+    const uint32_t ver = rx[0];
+    const uint32_t stride = (ver >= 0x40000u) ? 5u : 3u;
+    rc = scmiPerfCall(shmem, db, token, 1u, nullptr, 0u, rx, 4u, rxN);
+    uint32_t domains = (rc == 0 && rxN >= 1u) ? (rx[0] & 0xffffu) : 0u;
+    if (domains > 2u) domains = 2u;
+
+    uint32_t before[2] = {0, 0}, after[2] = {0, 0}, maxLvl[2] = {0, 0};
+    for (uint32_t d = 0; d < domains; ++d) {
+        if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u)
+            before[d] = rx[0];
+        after[d] = before[d];
+
+        uint32_t levels[64];
+        uint32_t count = 0, idx = 0;
+        for (unsigned page = 0; page < 16u && count < 64u; ++page) {
+            uint32_t tx[2] = {d, idx};
+            if (scmiPerfCall(shmem, db, token, 4u, tx, 2u, rx, 120u, rxN) != 0 || rxN < 1u) break;
+            const uint32_t got = rx[0] & 0xfffu;
+            const uint32_t rem = rx[0] >> 16;
+            if (got == 0u) break;
+            for (uint32_t k = 0; k < got && count < 64u; ++k) {
+                const uint32_t off = 1u + k * stride;
+                if (off >= rxN) break;
+                levels[count++] = rx[off];
+            }
+            idx += got;
+            if (rem == 0u) break;
+        }
+        if (count > 0u) {
+            maxLvl[d] = levels[count - 1u];
+            if (mode >= 2u) {
+                uint32_t pick = (mode >= 3u) ? (count - 1u) : (((count - 1u) * 82u) / 100u);
+                if (pick >= count) pick = count - 1u;
+                uint32_t tx[2] = {d, levels[pick]};
+                int setRc = scmiPerfCall(shmem, db, token, 7u, tx, 2u, rx, 2u, rxN);
+                if (setRc == 0 && scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u)
+                    after[d] = rx[0];
+                report("MOJITO_CPUFREQ d%u levels=%u before=%u pick=%u/%u set=%d after=%u max=%u\n",
+                       d, count, before[d], pick, levels[pick], setRc, after[d], maxLvl[d]);
+            }
+        }
+    }
+    snprintf(mojito_cpufreq_status, sizeof(mojito_cpufreq_status),
+             "v%x d0:%u->%u/%u d1:%u->%u/%u",
+             ver, before[0], after[0], maxLvl[0], before[1], after[1], maxLvl[1]);
+    report("MOJITO_CPUFREQ %s\n", mojito_cpufreq_status);
+    OSSafeReleaseNULL(shmMap);
+    OSSafeReleaseNULL(dbMap);
+}
+
 static void cryptoWorker(void *, wait_result_t) {
+    mojitoCpuFreqBoost();
     softwareAesProbeBlocking();
     appleKeyStoreProbeBlocking();
     thread_terminate(current_thread());
