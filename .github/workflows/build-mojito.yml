@@ -42,6 +42,22 @@ jobs:
           path: UniXNU
           fetch-depth: 1
 
+      - name: Checkout Adreno830 driver (Pagani-Drivers)
+        uses: actions/checkout@v4
+        with:
+          repository: IssacL04/UniXNU-Pagani-Drivers
+          ref: c888efd3ce1b817d13f28783a77cf689cb2255c9
+          path: pagani-drivers
+          fetch-depth: 1
+
+      - name: Checkout AdrenoMetal ABI headers
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/AdrenoMetal
+          ref: 6d7f73437087c57ee54a41adceb1735daaea405e
+          path: adreno-metal
+          fetch-depth: 1
+
       - name: Cache 21H461 IPSW extracts
         uses: actions/cache@v4
         with:
@@ -182,6 +198,39 @@ jobs:
           cp "$BOOT/kernel/kernel.macho" "$OUT/tree/build/xnu-prelink/native-owner-ufs-rootauth3-candidate.macho"
           cp "$BOOT/kernel/kernel.json" "$OUT/tree/build/xnu-prelink/native-owner-ufs-rootauth3-candidate.json"
           ./unixnu defconfig mojito_defconfig -D ../device > /tmp/s4d.log 2>&1 || { tail -30 /tmp/s4d.log; exit 1; }
+
+      - name: Stage Adreno 830 Y900 GPU firmware (public GMU + secret SQE/AQE/ZAP)
+        env:
+          MOJITO_GPU_SQE_XZ_B64: ${{ secrets.MOJITO_GPU_SQE_XZ_B64 }}
+          MOJITO_GPU_AQE_ZAP_XZ_B64: ${{ secrets.MOJITO_GPU_AQE_ZAP_XZ_B64 }}
+        run: |
+          mkdir -p device/.cache/firmware/mojito-gpu
+          curl --fail --retry 5 --retry-delay 3 --location \
+            -o device/.cache/firmware/mojito-gpu/gen80000_gmu.bin \
+            https://gitlab.com/kernel-firmware/linux-firmware/-/raw/2b2c1f39d7ae274bfe56d829e62d3993249e3a82/qcom/gen80000_gmu.bin
+          python3 - <<'PY'
+          import base64, hashlib, json, lzma, os
+          from pathlib import Path
+          fw_dir = Path("device/.cache/firmware/mojito-gpu")
+          sqe_b64 = os.environ.get("MOJITO_GPU_SQE_XZ_B64", "").strip()
+          aqe_zap_b64 = os.environ.get("MOJITO_GPU_AQE_ZAP_XZ_B64", "").strip()
+          assert sqe_b64 and aqe_zap_b64, "Missing MOJITO_GPU_* firmware secrets"
+          (fw_dir / "gen80000_sqe.fw").write_bytes(lzma.decompress(base64.b64decode(sqe_b64)))
+          az = json.loads(lzma.decompress(base64.b64decode(aqe_zap_b64)).decode("utf-8"))
+          (fw_dir / "gen80000_aqe.fw").write_bytes(base64.b64decode(az["gen80000_aqe.fw"]))
+          (fw_dir / "gen80000_zap.mbn").write_bytes(base64.b64decode(az["gen80000_zap.mbn"]))
+          pins = {
+              "gen80000_gmu.bin": (88896, "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"),
+              "gen80000_sqe.fw":  (111892, "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"),
+              "gen80000_aqe.fw":  (25340, "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"),
+              "gen80000_zap.mbn": (12088, "d455e51787e4a4eb5a3d287644c4ee4ba736da311ef155f7a481e8317fb5ae6b"),
+          }
+          for name, (sz, want) in pins.items():
+              data = (fw_dir / name).read_bytes()
+              got = hashlib.sha256(data).hexdigest()
+              assert len(data) == sz and got == want, f"{name}: len={len(data)} sha={got}"
+              print(f"[OK] {name} ({sz} B, sha256={got[:16]}...)")
+          PY
 
       - name: Build main kernel (with SM8750 root-auth & lock_rw patch)
         working-directory: UniXNU

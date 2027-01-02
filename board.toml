@@ -54,6 +54,8 @@ include = [
   "ShengUfs",
   "GopFramebuffer",
   "VerifiedRoot",
+  "ArmSmmu4K",
+  "AdrenoPM4",
 ]
 
 [kernel]
@@ -80,6 +82,7 @@ archives = [
   "component:GopFramebuffer",
   "component:AppleKeyStoreState",
   "build-gop-legacy-display.py",
+  "device:scripts/build-mojito-gpu.py",
 ]
 
 [kernel.prelink]
@@ -98,6 +101,7 @@ roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.iokit.IOSurface",
   "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOGPUFamily",
   "com.apple.iokit.IOHIDFamily",
   "com.apple.iokit.IOHIDEventDriver",
 ]
