@@ -42,12 +42,12 @@ jobs:
           path: UniXNU
           fetch-depth: 1
 
-      - name: Checkout Adreno830 driver (Pagani-Drivers)
+      - name: Checkout Adreno830 driver (Shad0w23333/Adreno830)
         uses: actions/checkout@v4
         with:
-          repository: IssacL04/UniXNU-Pagani-Drivers
-          ref: c888efd3ce1b817d13f28783a77cf689cb2255c9
-          path: pagani-drivers
+          repository: Shad0w23333/Adreno830
+          ref: 1a1321056ffc5428ae925f4680093718b46ca7c2
+          path: adreno830
           fetch-depth: 1
 
       - name: Checkout AdrenoMetal ABI headers
@@ -233,7 +233,7 @@ jobs:
           PY
           TREE="$PWD/UniXNU/out/mojito/ipados-17.7.11-21H461/mojito/tree"
           mkdir -p "$TREE/drivers" "$TREE/kits/Sm8750Platform"
-          ln -sfn "$PWD/pagani-drivers/drivers/Adreno830" "$TREE/drivers/Adreno830"
+          ln -sfn "$PWD/adreno830" "$TREE/drivers/Adreno830"
           ln -sfn "$PWD/adreno-metal" "$TREE/drivers/AdrenoMetal"
           ls -ld "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/.cache/firmware/mojito-gpu"
 

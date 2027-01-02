@@ -159,11 +159,14 @@ def main() -> None:
     dev_env = Path(os.environ["UNIXNU_DEVICE"]).resolve() if os.environ.get("UNIXNU_DEVICE") else None
     if not ADRENO_SRC.is_dir():
         cands = [
+            ROOT / "../../../../../../adreno830",
             ROOT / "../../../../../../pagani-drivers/drivers/Adreno830",
+            ROOT / "../../../../../adreno830",
             ROOT / "../../../../../pagani-drivers/drivers/Adreno830",
         ]
         if dev_env:
-            cands.insert(0, dev_env.parent / "pagani-drivers/drivers/Adreno830")
+            cands.insert(0, dev_env.parent / "adreno830")
+            cands.insert(1, dev_env.parent / "pagani-drivers/drivers/Adreno830")
         for cand in cands:
             if cand.is_dir():
                 ADRENO_SRC.parent.mkdir(parents=True, exist_ok=True)
