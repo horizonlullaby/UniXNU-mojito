@@ -1,0 +1,183 @@
+name: Build Y900 13 (mojito) M9 Userspace Metal (Turnip A830 + NativeAdrenoMetal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_run_id:
+        description: "Completed build-mojito.yml run ID supplying payload.img (scratch-data.img + trustcache)"
+        required: true
+        type: string
+      runner:
+        description: "GitHub macOS runner image"
+        type: choice
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-metal:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout UniXNU_Enc3l (A830 Turnip/Metal scripts & 13 Mesa patches)
+        uses: actions/checkout@v4
+        with:
+          repository: IssacL04/UniXNU_Enc3l
+          ref: a6ff7768bba6b9f285ac4c3e5b2c5d4904a016a3
+          path: work
+          fetch-depth: 1
+          submodules: false
+
+      - name: Checkout IssacL04/AdrenoMetal (exact Enc3l submodule pin, 26 m2v patches)
+        uses: actions/checkout@v4
+        with:
+          repository: IssacL04/AdrenoMetal
+          ref: a4aa33c84fa6b0971374006d30edb436966a4801
+          path: work/drivers/AdrenoMetal
+          fetch-depth: 1
+
+      - name: Checkout Shad0w23333/Adreno830 (exact M8 kernel ABI v2 pin)
+        uses: actions/checkout@v4
+        with:
+          repository: Shad0w23333/Adreno830
+          ref: 1a1321056ffc5428ae925f4680093718b46ca7c2
+          path: work/drivers/Adreno830
+          fetch-depth: 1
+
+      - name: Checkout AdrenoPM4 (exact Enc3l submodule pin)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/AdrenoPM4
+          ref: 282606b528b2595bc4274ea7490b62b323f35a5f
+          path: work/kits/AdrenoPM4
+          fetch-depth: 1
+
+      - name: Checkout GopFramebuffer (exact Enc3l submodule pin)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/GopFramebuffer
+          ref: 19ef3a75ad2c53da85b8d923553d922716fce377
+          path: work/drivers/GopFramebuffer
+          fetch-depth: 1
+
+      - name: Checkout DarwinBoot (exact Enc3l submodule pin)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 3c75734014cdab0acd9541e88057b7606ee7ae08
+          path: work/drivers/DarwinBoot
+          fetch-depth: 1
+
+      - name: Download base payload.img from M8 kernel run
+        uses: actions/download-artifact@v4
+        with:
+          name: mojito-ipados-17-m1
+          run-id: ${{ inputs.base_run_id }}
+          github-token: ${{ github.token }}
+          path: base-artifacts
+          pattern: payload.img
+
+      - name: Install host build tools & Rust 1.98.0 (aarch64-apple-ios)
+        run: |
+          set -euo pipefail
+          mkdir -p work/drivers/NativeMobileDisplay
+          brew install cmake ninja llvm bison flex glslang shaderc spirv-tools mtools
+          if ! command -v rustup >/dev/null 2>&1; then
+            brew install rustup
+          fi
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          if [ -d "$(brew --prefix rustup 2>/dev/null)/bin" ]; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Extract base scratch-data.img and pinned Apple trustcache
+        run: |
+          set -euo pipefail
+          mkdir -p work/build/original-static-system-trust base-extracted
+          MTOOLS_SKIP_CHECK=1 mcopy -i base-artifacts/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.trustcache \
+            work/build/original-static-system-trust/original-static-system.bundle
+          MTOOLS_SKIP_CHECK=1 mcopy -i base-artifacts/payload.img ::/EFI/UniXNU/Payloads/scratch-data.img \
+            base-extracted/scratch-data.img
+          test "$(shasum -a 256 work/build/original-static-system-trust/original-static-system.bundle | cut -d' ' -f1)" \
+            = "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7"
+          ls -lh base-extracted/scratch-data.img work/build/original-static-system-trust/original-static-system.bundle
+
+      - name: Checkout & patch pinned Mesa and metal2vulkan
+        working-directory: work
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          root = Path.cwd()
+          def checkout(path, url, rev, dirs=()):
+              path.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', 'init', '-q', str(path)], check=True)
+              subprocess.run(['git', '-C', str(path), 'remote', 'add', 'origin', url], check=True)
+              subprocess.run(['git', '-C', str(path), 'fetch', '--depth', '1', 'origin', rev], check=True)
+              if dirs:
+                  subprocess.run(['git', '-C', str(path), 'sparse-checkout', 'init', '--cone'], check=True)
+                  subprocess.run(['git', '-C', str(path), 'sparse-checkout', 'set', *dirs], check=True)
+              subprocess.run(['git', '-C', str(path), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = root / '.cache/mesa-work'
+          checkout(mesa, pins['mesa']['mirror'], pins['mesa']['commit'], pins['mesa']['sparse_directories'])
+          for patch in pins['patches']:
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(root / patch)], check=True)
+          sys.path.insert(0, str(root / 'scripts'))
+          from mesa_patch_identity import validate_recorded_patches
+          validate_recorded_patches(root, mesa, pins)
+          tr = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(root / '.cache/gpu-reference/metal2vulkan', tr['repository'], tr['commit'])
+          print('PASS: Mesa (13 patches) and metal2vulkan checked out and verified')
+          PY
+          mkdir -p .cache/mesa-tools/bin
+          ln -sfn "$(brew --prefix bison)/bin/bison" .cache/mesa-tools/bin/bison
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/python -m pip install -r scripts/requirements-adreno-compiler.txt
+
+      - name: Build Turnip A830 (libvulkan_freedreno.dylib), NativeAdrenoMetal.bundle & owner-trust.bundle
+        working-directory: work
+        run: |
+          set -euo pipefail
+          python3 scripts/build-turnip-darwin.py --target ios
+          python3 scripts/build-adreno-metal-plugin.py --chip a830 --target ios
+          python3 scripts/make-owner-trust-bundle.py
+
+      - name: Stage Metal plugin into scratch-data.img (preserving Data Volume UUID)
+        working-directory: work
+        run: |
+          set -euo pipefail
+          mkdir -p ../metal-out
+          printf 'TU_DEBUG=sysmem,nocb\n' > ../metal-out/a830.env
+          python3 scripts/add-gpu-plugin-data.py \
+            --publish \
+            --clients 'iconservicesagent,@apps,@extensions' \
+            --env ../metal-out/a830.env \
+            ../base-extracted/scratch-data.img \
+            ../metal-out/scratch-data.img
+          cp build/adreno-metal-plugin/owner-trust.bundle ../metal-out/owner-trust.bundle
+          cp build/adreno-metal-plugin/owner-trust.json ../metal-out/owner-trust.json
+          cp build/adreno-metal-plugin/trust.json ../metal-out/trust.json
+          ls -lh ../metal-out/
+
+      - name: Upload M9 Metal artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mojito-metal-m9
+          retention-days: 7
+          path: |
+            metal-out/**
+            work/.cache/mesa-tu-*.log
+            work/build/adreno-metal-bridge/build-*.log
