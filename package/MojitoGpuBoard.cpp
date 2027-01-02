@@ -11,6 +11,9 @@
 #endif
 #include "Adreno830Board.h"
 #include "Adreno830Status.h"
+#ifndef MOJITO_GPU_HOST_TEST
+#include "A830Fence.h"
+#endif
 #include "MojitoGpuInputs.h"
 #include "MojitoGpuFirmwarePins.h"
 
@@ -187,5 +190,29 @@ extern "C" void mojito_gpu_start(void) {
 extern "C" const char *mojito_gpu_status_row(void) {
     if (!__atomic_load_n(&gMojitoGpuStarted, __ATOMIC_ACQUIRE)) return "off";
     return adreno830_status.rows[0][0] ? adreno830_status.rows[0] : "init";
+}
+
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    A830Fence *f = A830Fence::instance();
+    if (!f || !f->any() || f->lost()) return false;
+    if (submitted) *submitted = f->lastSubmitted();
+    if (retired) *retired = f->completed();
+    return true;
+}
+
+extern "C" bool mojito_gpu_wait_for_display(uint64_t *submitsOut, uint32_t *waitUsOut) {
+    const uint64_t subs = __atomic_load_n(&adreno830_status.submits, __ATOMIC_ACQUIRE);
+    if (submitsOut) *submitsOut = subs;
+    if (waitUsOut) *waitUsOut = 0u;
+    A830Fence *f = A830Fence::instance();
+    if (!f || !f->any() || f->lost()) return false;
+    const uint32_t target = f->lastSubmitted();
+    if (f->passed(target)) return true;
+    const uint64_t t0 = a830Now();
+    (void)f->waitNs(target, 50000000ull);
+    if (waitUsOut) {
+        *waitUsOut = static_cast<uint32_t>(a830AbsToNs(a830Now() - t0) / 1000ull);
+    }
+    return f->passed(target);
 }
 #endif

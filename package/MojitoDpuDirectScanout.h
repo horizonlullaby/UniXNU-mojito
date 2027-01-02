@@ -32,6 +32,9 @@ extern char mojito_dpu_status[112];
 extern volatile uint32_t mojito_dpu_flips;
 extern volatile uint32_t mojito_dpu_latch_us;
 extern volatile uint32_t mojito_dpu_clean_us;
+bool mojito_gpu_wait_for_display(uint64_t *submitsOut, uint32_t *waitUsOut);
+extern volatile uint32_t native_adreno_io_coherent;
+void pagani_display_vsync(uint64_t te_mach, uint64_t period_ticks);
 }
 #endif
 
@@ -225,6 +228,10 @@ struct DirectRuntime {
     uint64_t            prevReleased;
     uint64_t            fallbacks;
     uint64_t            revertsToSplash;
+    uint64_t            lastGpuSubmits;
+    uint64_t            vsyncPeriodTicks;
+    uint64_t            gpuWaits;
+    uint64_t            cleanSkips;
 };
 
 #ifndef MOJITO_DPU_HOST_TEST
@@ -760,6 +767,7 @@ static __attribute__((noinline)) void startIfEnabled() {
     DirectRuntime &rt = gDirect;
     rt.mode = mode;
     rt.shownSlot = -1;
+    nanoseconds_to_absolutetime(8333333ull, &rt.vsyncPeriodTicks);
     rt.lock = IOLockAlloc();
     char topoTag[40] = {};
     if (!rt.lock || !checkClockGate() || !mapMdssAndMdp(rt) || !discoverTopology(rt, topoTag, sizeof(topoTag))) {
@@ -821,6 +829,12 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
                                                        uint64_t stride,
                                                        uint64_t allocation) {
     if (!isActive() || !gDirect.lock) return false;
+    // Wait for Adreno 830 to retire all in-flight rendering (with GPU UCHE/L2 cache
+    // clean via CP_EVENT_WRITE7) BEFORE taking rt.lock and programming DPU VIG0..VIG3.
+    uint64_t gpuSubs = 0ull;
+    uint32_t gpuWaitUs = 0u;
+    (void)mojito_gpu_wait_for_display(&gpuSubs, &gpuWaitUs);
+
     DirectRuntime &rt = gDirect;
     IOLockLock(rt.lock);
     if (!isActive()) {
@@ -837,15 +851,20 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
 
     const uint64_t frameBytes = static_cast<uint64_t>(height) * stride;
     const uint32_t wantStride = static_cast<uint32_t>(stride);
+    const bool gpuRendered = (gpuSubs > rt.lastGpuSubmits);
+    const bool skipCpuClean = gpuRendered &&
+        (__atomic_load_n(&native_adreno_io_coherent, __ATOMIC_ACQUIRE) < 2u);
     const uint64_t tClean0 = nowUs();
 
     int32_t slot = findSlotLocked(rt, surface, memory, frameBytes);
     if (slot >= 0) {
         rt.cacheHits++;
         SurfaceSlot &sl = rt.slots[slot];
-        if (sl.aliasVa) {
+        if (!skipCpuClean && sl.aliasVa) {
             mojito_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(sl.aliasVa),
                                              static_cast<size_t>(sl.frameBytes));
+        } else if (skipCpuClean) {
+            rt.cleanSkips++;
         }
     } else {
         slot = pickVictimSlotLocked(rt);
@@ -924,11 +943,15 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
     rt.curStride = wantStride;
     rt.shownSlot = slot;
     rt.flipsShown++;
+    rt.lastGpuSubmits = gpuSubs;
+    if (gpuWaitUs > 0u) rt.gpuWaits++;
     __atomic_store_n(&mojito_dpu_flips, static_cast<uint32_t>(rt.flipsShown), __ATOMIC_RELAXED);
     __atomic_store_n(&mojito_dpu_latch_us, latchUs, __ATOMIC_RELAXED);
     __atomic_store_n(&mojito_dpu_clean_us, cleanUs, __ATOMIC_RELAXED);
+    const uint64_t vsyncPeriod = rt.vsyncPeriodTicks;
 
     IOLockUnlock(rt.lock);
+    pagani_display_vsync(mach_absolute_time(), vsyncPeriod);
     return true;
 }
 

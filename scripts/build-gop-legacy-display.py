@@ -530,6 +530,7 @@ if 'MOJITO_DPU_DIRECT_PATCH' not in provider_text:
         'extern "C" void mojito_dpu_direct_revert(const char *);\n'
         'extern "C" bool mojito_dpu_direct_is_active(void);\n'
         'extern "C" bool mojito_dpu_direct_try_scanout(OSObject *,IOMemoryDescriptor *,uint32_t,uint32_t,uint64_t,uint64_t);\n'
+        'extern "C" bool mojito_gpu_wait_for_display(uint64_t *,uint32_t *);\n'
     )
     provider_text = provider_text.replace(guard_dpu, dpu_decls + guard_dpu, 1)
 
@@ -558,6 +559,7 @@ if 'MOJITO_DPU_DIRECT_PATCH' not in provider_text:
             finishTransfer(request);
             return;
         }
+        (void)mojito_gpu_wait_for_display(nullptr,nullptr);
         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'''
     require(map_src_old in provider_text, 'provider source map anchor missing')
     provider_text = provider_text.replace(map_src_old, map_src_new, 1)

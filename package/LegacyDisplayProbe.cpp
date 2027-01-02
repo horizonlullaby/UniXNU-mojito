@@ -49,7 +49,7 @@ int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
 void sheng_dpu_vblank_arm(bool) {}
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
 bool native_adreno_both_rings_fences(uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return false; }
-bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+// native_adreno_fences() is strongly defined by MojitoGpuBoard.cpp via A830Fence::instance().
 bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return false; }
 void native_adreno_register_display_wake(void (*)(void *), void *) {}

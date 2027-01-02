@@ -264,7 +264,7 @@ def main() -> None:
     subprocess.run(["xcrun", "ar", "rcs", str(ARCHIVE), *map(str, objects)], check=True)
     defined = symbols(ARCHIVE)
     problems = []
-    for sym in ("_mojito_gpu_start", "_mojito_gpu_status_row"):
+    for sym in ("_mojito_gpu_start", "_mojito_gpu_status_row", "_native_adreno_fences", "_mojito_gpu_wait_for_display"):
         if defined.get(sym) != "strong":
             problems.append(f"{sym} is {defined.get(sym, 'undefined')}, want strong")
     want_fw = "weak" if args.no_firmware else "strong"
