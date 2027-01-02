@@ -191,6 +191,28 @@ def main() -> None:
     sm8750_kit = ROOT / "kits/Sm8750Platform"
     if not sm8750_kit.is_dir():
         sm8750_kit.mkdir(parents=True, exist_ok=True)
+    # Ensure kits/ArmSmmu4K matches Adreno830@1a1321056f (e923329e74, with capacity_pages).
+    # unixnu build kernel re-runs tree.assemble() before archives, which can reset kits/ArmSmmu4K.
+    smmu_dst = ROOT / "kits/ArmSmmu4K"
+    live_h = smmu_dst / "ArmSmmu4KLive.h"
+    if not (live_h.is_file() and "capacity_pages" in live_h.read_text(encoding="utf-8", errors="replace")):
+        smmu_cands = [
+            ROOT / "../../../../../../arm-smmu-4k",
+            ROOT / "../../../../../arm-smmu-4k",
+        ]
+        if dev_env:
+            smmu_cands.insert(0, dev_env.parent / "arm-smmu-4k")
+        for cand in smmu_cands:
+            if (cand / "ArmSmmu4KLive.h").is_file() and "capacity_pages" in (cand / "ArmSmmu4KLive.h").read_text(encoding="utf-8", errors="replace"):
+                if smmu_dst.is_symlink():
+                    smmu_dst.unlink()
+                elif smmu_dst.exists():
+                    import shutil
+                    shutil.rmtree(smmu_dst)
+                smmu_dst.symlink_to(cand.resolve(), target_is_directory=True)
+                break
+    if not ((smmu_dst / "ArmSmmu4KLive.h").is_file() and "capacity_pages" in (smmu_dst / "ArmSmmu4KLive.h").read_text(encoding="utf-8", errors="replace")):
+        fail(f"{smmu_dst}/ArmSmmu4KLive.h does not match e923329e74 (missing capacity_pages)")
     if not RECORD.is_file():
         fail(f"{RECORD} missing; run XNU bootstrap pass first")
 

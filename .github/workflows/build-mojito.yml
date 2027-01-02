@@ -241,10 +241,12 @@ jobs:
           PY
           TREE="$PWD/UniXNU/out/mojito/ipados-17.7.11-21H461/mojito/tree"
           mkdir -p "$TREE/drivers" "$TREE/kits/Sm8750Platform"
-          rm -rf "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/kits/ArmSmmu4K"
+          rm -rf "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/kits/ArmSmmu4K" "$PWD/UniXNU/kits/ArmSmmu4K"
           ln -s "$PWD/adreno830" "$TREE/drivers/Adreno830"
           ln -s "$PWD/adreno-metal" "$TREE/drivers/AdrenoMetal"
+          ln -s "$PWD/arm-smmu-4k" "$PWD/UniXNU/kits/ArmSmmu4K"
           ln -s "$PWD/arm-smmu-4k" "$TREE/kits/ArmSmmu4K"
+          grep -q capacity_pages "$TREE/kits/ArmSmmu4K/ArmSmmu4KLive.h"
           ls -ld "$TREE/drivers/Adreno830" "$TREE/drivers/AdrenoMetal" "$TREE/kits/ArmSmmu4K" "$TREE/.cache/firmware/mojito-gpu"
 
       - name: Build main kernel (with SM8750 root-auth & lock_rw patch)
