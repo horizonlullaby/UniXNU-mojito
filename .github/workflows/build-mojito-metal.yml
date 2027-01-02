@@ -39,12 +39,12 @@ jobs:
           path: work/drivers/AdrenoMetal
           fetch-depth: 1
 
-      - name: Checkout Shad0w23333/Adreno830 (exact M8 kernel ABI v2 pin)
+      - name: Checkout IssacL04/Adreno740 (exact Enc3l submodule pin, additive ABI v2 header)
         uses: actions/checkout@v4
         with:
-          repository: Shad0w23333/Adreno830
-          ref: 1a1321056ffc5428ae925f4680093718b46ca7c2
-          path: work/drivers/Adreno830
+          repository: IssacL04/Adreno740
+          ref: 9c34ea46aa991c4fed6f0347a814473ad626de77
+          path: work/drivers/Adreno740
           fetch-depth: 1
 
       - name: Checkout AdrenoPM4 (exact Enc3l submodule pin)
