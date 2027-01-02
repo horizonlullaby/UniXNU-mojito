@@ -33,3 +33,4 @@ phone-vm-page-limits.patch
 mojito-gop-console.patch
 mojito-owner-startup-log.patch
 mojito-corpse-log.patch
+mojito-perf-strip-dev-overhead.patch

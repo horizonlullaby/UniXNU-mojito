@@ -1,0 +1,59 @@
+Strip DEVELOPMENT sanitizer and debug-tracking overhead from iPadOS 17 BCM2837
+so the kernel executes with RELEASE-parity hotpaths while keeping DEVELOPMENT
+boot-argument parsing, zleaks/pgzalloc compatibility, and prelink ABI:
+- Drop iokitstats/iotracking from IOKIT_DEV and LIBKERN_DEV.
+- Drop config_iotrace from PERF_DBG_DEV.
+- Enable config_skip_precise_user_kernel_time and drop importance_trace in MACH_DEV.
+- Drop ubsan_minimal from VM_DEV (keep pgzalloc for pgz-aligned-validation.patch).
+- Guard zone_leaks_scan in osfmk/kern/zalloc.c under #if IOTRACKING.
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -42,27 +42,27 @@
+ #  MULTIPATH =      [ multipath mptcp ]
+ #  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep ]
+ #  IOKIT_RELEASE =  [ IOKIT_BASE ]
+-#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEV =      [ IOKIT_BASE ]
+ #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
+ #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 ]
+ #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
+-#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
+ #  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_taskwatch ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+ #  SCHED_DEV =      [ SCHED_BASE ]
+ #  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
+ #  VM_BASE =        [ vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap ]
+ #  VM_RELEASE =     [ VM_BASE ]
+-#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal pgzalloc ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal pgzalloc ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
+ #  SECURITY_BASE =     [ config_macf kernel_integrity config_secure_bsd_root ]
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10638,7 +10638,11 @@
+ 
+ 	zone_unlock(zone);
+ 
++#if IOTRACKING
+ 	zone_leaks_scan(array, count, (uint32_t)zone_elem_outer_size(zone), &found);
++#else
++	found = 0;
++#endif
+ 	assert(found <= count);
+ 
+ 	for (idx = 0; idx < count; idx++) {

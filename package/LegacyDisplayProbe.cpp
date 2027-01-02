@@ -419,13 +419,51 @@ extern "C" {
 char mojito_cpufreq_status[96] = "off";
 }
 
-// SM8750 (sun) ARM SCMI Performance Protocol (0x13) via CPUCP mailbox.
+// SM8750 (sun) ARM SCMI Performance Protocol (0x13) via CPUCP mailbox + FastChannels.
 // Verified against Y900 live FDT and Y900 BOOT.BIN PianoThermal:
 //   scmi-shmem@0 = 0x17b4e000 (polling channel, status @ +0x04, flags @ +0x10,
 //                              len @ +0x14, hdr @ +0x18, payload @ +0x1c)
 //   cpucp-v2 TX  = 0x17830000 (doorbell write 1 @ +0x104)
+//   SCMI Perf v4.0 uses level_indexing_mode (domain attr bit 25 -> word[4] level_index)
+//   and FastChannels (PERF_DESCRIBE_FASTCHANNEL msg 0x0b for LEVEL_SET=7 / LEVEL_GET=8).
 // Gated by boot-arg mojito-cpufreq=<0|1|2|3>:
 //   0 = disabled, 1 = read-only query, 2 = boost ~82% max, 3 = boost 100% max.
+struct ScmiFastChannel {
+    IOMemoryMap *chanMap;
+    IOMemoryMap *dbMap;
+    volatile uint32_t *chanReg;
+    volatile uint8_t *dbReg;
+    uint32_t dbWidth;
+    uint64_t dbSet;
+    uint64_t dbPreserve;
+    bool hasDb;
+};
+
+static void scmiFcRelease(ScmiFastChannel &fc) {
+    OSSafeReleaseNULL(fc.chanMap);
+    OSSafeReleaseNULL(fc.dbMap);
+    fc.chanReg = nullptr;
+    fc.dbReg = nullptr;
+    fc.hasDb = false;
+}
+
+static uintptr_t scmiMapMmioOffset(uint64_t phys, IOMemoryMap *&mapOut) {
+    mapOut = nullptr;
+    if (!phys) return 0;
+    const uint64_t pageBase = phys & ~0xfffULL;
+    const uint64_t pageOff = phys & 0xfffULL;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pageBase, 0x1000ULL);
+    if (!mem) return 0;
+    IOMemoryMap *m = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    OSSafeReleaseNULL(mem);
+    if (!m || !m->getVirtualAddress()) {
+        OSSafeReleaseNULL(m);
+        return 0;
+    }
+    mapOut = m;
+    return (uintptr_t)m->getVirtualAddress() + (uintptr_t)pageOff;
+}
+
 static int scmiPerfCall(volatile uint32_t *shmem, volatile uint32_t *doorbell,
                         uint32_t &token, uint32_t msgId,
                         const uint32_t *txWords, uint32_t txCount,
@@ -466,6 +504,76 @@ static int scmiPerfCall(volatile uint32_t *shmem, volatile uint32_t *doorbell,
     return status;
 }
 
+static bool scmiDescribeFastChannel(volatile uint32_t *shmem, volatile uint32_t *db,
+                                    uint32_t &token, uint32_t domain, uint32_t msgId,
+                                    ScmiFastChannel &fc) {
+    fc = {};
+    uint32_t rx[16], rxN = 0;
+    if (scmiPerfCall(shmem, db, token, 2u, &msgId, 1u, rx, 4u, rxN) != 0 || rxN < 1u)
+        return false;
+    uint32_t tx[2] = {domain, msgId};
+    if (scmiPerfCall(shmem, db, token, 0x0bu, tx, 2u, rx, 16u, rxN) != 0 || rxN < 5u)
+        return false;
+    if (rx[4] != 4u) return false;
+    const uint64_t chanAddr = (uint64_t)rx[2] | ((uint64_t)rx[3] << 32);
+    uintptr_t chanVa = scmiMapMmioOffset(chanAddr, fc.chanMap);
+    if (!chanVa) return false;
+    fc.chanReg = reinterpret_cast<volatile uint32_t *>(chanVa);
+    if (rx[0] & 1u) {
+        if (rxN < 11u) {
+            scmiFcRelease(fc);
+            return false;
+        }
+        const uint64_t dbAddr = (uint64_t)rx[5] | ((uint64_t)rx[6] << 32);
+        uintptr_t dbVa = scmiMapMmioOffset(dbAddr, fc.dbMap);
+        if (!dbVa) {
+            scmiFcRelease(fc);
+            return false;
+        }
+        fc.dbReg = reinterpret_cast<volatile uint8_t *>(dbVa);
+        fc.dbWidth = 1u << ((rx[0] >> 1) & 3u);
+        fc.dbSet = (uint64_t)rx[7] | ((uint64_t)rx[8] << 32);
+        fc.dbPreserve = (uint64_t)rx[9] | ((uint64_t)rx[10] << 32);
+        fc.hasDb = true;
+    }
+    return true;
+}
+
+static void scmiFcWrite(const ScmiFastChannel &fc, uint32_t value) {
+    *fc.chanReg = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!fc.hasDb || !fc.dbReg) return;
+    if (fc.dbWidth == 1u) {
+        uint8_t cur = fc.dbPreserve ? (*fc.dbReg & (uint8_t)fc.dbPreserve) : 0u;
+        *fc.dbReg = (uint8_t)(cur | (uint8_t)fc.dbSet);
+    } else if (fc.dbWidth == 2u) {
+        volatile uint16_t *r = reinterpret_cast<volatile uint16_t *>(fc.dbReg);
+        uint16_t cur = fc.dbPreserve ? (*r & (uint16_t)fc.dbPreserve) : 0u;
+        *r = (uint16_t)(cur | (uint16_t)fc.dbSet);
+    } else if (fc.dbWidth == 4u) {
+        volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(fc.dbReg);
+        uint32_t cur = fc.dbPreserve ? (*r & (uint32_t)fc.dbPreserve) : 0u;
+        *r = (uint32_t)(cur | (uint32_t)fc.dbSet);
+    } else if (fc.dbWidth == 8u) {
+        volatile uint64_t *r = reinterpret_cast<volatile uint64_t *>(fc.dbReg);
+        uint64_t cur = fc.dbPreserve ? (*r & fc.dbPreserve) : 0u;
+        *r = cur | fc.dbSet;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct ScmiOpp {
+    uint32_t freqKhz;
+    uint32_t cmdVal;
+};
+
+static uint32_t scmiLookupKhz(const ScmiOpp *opps, uint32_t count, uint32_t raw) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (opps[i].cmdVal == raw) return opps[i].freqKhz;
+    }
+    return raw;
+}
+
 static void mojitoCpuFreqBoost(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("mojito-cpufreq", &mode, sizeof(mode)) || mode == 0u) return;
@@ -500,13 +608,17 @@ static void mojitoCpuFreqBoost(void) {
     uint32_t domains = (rc == 0 && rxN >= 1u) ? (rx[0] & 0xffffu) : 0u;
     if (domains > 2u) domains = 2u;
 
-    uint32_t before[2] = {0, 0}, after[2] = {0, 0}, maxLvl[2] = {0, 0};
+    uint32_t beforeKhz[2] = {0, 0}, afterKhz[2] = {0, 0}, maxKhz[2] = {0, 0};
+    uint32_t fcMask = 0;
     for (uint32_t d = 0; d < domains; ++d) {
-        if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u)
-            before[d] = rx[0];
-        after[d] = before[d];
+        uint32_t domAttr = 0;
+        if (scmiPerfCall(shmem, db, token, 3u, &d, 1u, rx, 8u, rxN) == 0 && rxN >= 1u)
+            domAttr = rx[0];
+        const bool levelIdxMode = (ver >= 0x40000u) && (((domAttr >> 25) & 1u) != 0u);
+        const bool hasFcAttr = (((domAttr >> 27) & 1u) != 0u);
+        if (levelIdxMode) fcMask |= (1u << (4u + d));
 
-        uint32_t levels[64];
+        ScmiOpp opps[64];
         uint32_t count = 0, idx = 0;
         for (unsigned page = 0; page < 16u && count < 64u; ++page) {
             uint32_t tx[2] = {d, idx};
@@ -517,28 +629,72 @@ static void mojitoCpuFreqBoost(void) {
             for (uint32_t k = 0; k < got && count < 64u; ++k) {
                 const uint32_t off = 1u + k * stride;
                 if (off >= rxN) break;
-                levels[count++] = rx[off];
+                const uint32_t perfVal = rx[off];
+                const uint32_t indFreq = (ver >= 0x40000u && off + 3u < rxN && rx[off + 3u] != 0u)
+                    ? rx[off + 3u] : perfVal;
+                const uint32_t cmdVal = (levelIdxMode && off + 4u < rxN) ? rx[off + 4u] : perfVal;
+                uint32_t pos = count++;
+                while (pos > 0u && opps[pos - 1u].freqKhz > indFreq) {
+                    opps[pos] = opps[pos - 1u];
+                    --pos;
+                }
+                opps[pos].freqKhz = indFreq;
+                opps[pos].cmdVal = cmdVal;
             }
             idx += got;
             if (rem == 0u) break;
         }
+
+        ScmiFastChannel fcGet = {}, fcSet = {};
+        const bool haveFcGet = hasFcAttr && scmiDescribeFastChannel(shmem, db, token, d, 8u, fcGet);
+        const bool haveFcSet = hasFcAttr && scmiDescribeFastChannel(shmem, db, token, d, 7u, fcSet);
+        if (haveFcSet) fcMask |= (1u << d);
+        if (haveFcGet) fcMask |= (1u << (2u + d));
+
+        uint32_t beforeRaw = 0;
+        if (haveFcGet) {
+            beforeRaw = *fcGet.chanReg;
+        } else if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u) {
+            beforeRaw = rx[0];
+        }
+        beforeKhz[d] = scmiLookupKhz(opps, count, beforeRaw);
+        afterKhz[d] = beforeKhz[d];
+
         if (count > 0u) {
-            maxLvl[d] = levels[count - 1u];
+            maxKhz[d] = opps[count - 1u].freqKhz;
             if (mode >= 2u) {
                 uint32_t pick = (mode >= 3u) ? (count - 1u) : (((count - 1u) * 82u) / 100u);
                 if (pick >= count) pick = count - 1u;
-                uint32_t tx[2] = {d, levels[pick]};
-                int setRc = scmiPerfCall(shmem, db, token, 7u, tx, 2u, rx, 2u, rxN);
-                if (setRc == 0 && scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u)
-                    after[d] = rx[0];
-                report("MOJITO_CPUFREQ d%u levels=%u before=%u pick=%u/%u set=%d after=%u max=%u\n",
-                       d, count, before[d], pick, levels[pick], setRc, after[d], maxLvl[d]);
+                const uint32_t targetCmd = opps[pick].cmdVal;
+                int setRc = -1;
+                if (haveFcSet) {
+                    scmiFcWrite(fcSet, targetCmd);
+                    setRc = 0;
+                } else {
+                    uint32_t tx[2] = {d, targetCmd};
+                    setRc = scmiPerfCall(shmem, db, token, 7u, tx, 2u, rx, 2u, rxN);
+                }
+                IODelay(2000);
+                uint32_t afterRaw = beforeRaw;
+                if (haveFcGet) {
+                    afterRaw = *fcGet.chanReg;
+                } else if (scmiPerfCall(shmem, db, token, 8u, &d, 1u, rx, 2u, rxN) == 0 && rxN >= 1u) {
+                    afterRaw = rx[0];
+                }
+                afterKhz[d] = scmiLookupKhz(opps, count, afterRaw);
+                report("MOJITO_CPUFREQ d%u attr=%x lvl=%u fc=%u/%u idx=%u before=%u(%u) pick=%u/%u set=%d after=%u(%u) max=%u\n",
+                       d, domAttr, count, haveFcSet, haveFcGet, levelIdxMode,
+                       beforeRaw, beforeKhz[d], targetCmd, opps[pick].freqKhz,
+                       setRc, afterRaw, afterKhz[d], maxKhz[d]);
             }
         }
+        scmiFcRelease(fcGet);
+        scmiFcRelease(fcSet);
     }
     snprintf(mojito_cpufreq_status, sizeof(mojito_cpufreq_status),
-             "v%x d0:%u->%u/%u d1:%u->%u/%u",
-             ver, before[0], after[0], maxLvl[0], before[1], after[1], maxLvl[1]);
+             "v%x f%x d0:%u->%u d1:%u->%u",
+             ver, fcMask, beforeKhz[0] / 1000u, afterKhz[0] / 1000u,
+             beforeKhz[1] / 1000u, afterKhz[1] / 1000u);
     report("MOJITO_CPUFREQ %s\n", mojito_cpufreq_status);
     OSSafeReleaseNULL(shmMap);
     OSSafeReleaseNULL(dbMap);
