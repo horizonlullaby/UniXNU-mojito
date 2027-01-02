@@ -6,7 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ELDEN_NVT_FW_CHUNK 15360u
+#define ELDEN_NVT_FW_CHUNK 1024u
 #define ELDEN_NVT_FW_PARTITIONS 32u
 #define ELDEN_NVT_EVENT 0x130900u
 typedef struct {uint32_t file,ram,size,crc;} EldenNvtPartition;

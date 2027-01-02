@@ -99,13 +99,14 @@ static const char *mojitoHidState(void) {
 }
 
 static void mojitoTouchPrintStat(void) {
-    mojitoReport("MOJITO_TOUCH stat: stage=%u err=%d spi=%s chip=0x%04x fw=%s hid=%s gpio162=%d irq=%u poll=%u pts=%u xy=%d,%d pstage=%u proto=%u status=0x%08x ifd=0x%x fifo=%u pins=%08x/%08x/%08x/%08x irqpin=%08x\n",
+    mojitoReport("MOJITO_TOUCH stat: stage=%u err=%d spi=%s chip=0x%04x fw=%s(v%02x/f%02x/d%u) hid=%s gpio162=%d irq=%u poll=%u pts=%u xy=%d,%d pstage=%u trim=%02x%02x%02x%02x%02x%02x pins=%08x/%08x/%08x/%08x irqpin=%08x\n",
                  gTouchStage, gTouchError, gTouchSpiOk ? "ok" : "err",
-                 gTouchChip, gTouchFwOk ? "ok" : "err", mojitoHidState(),
-                 gTouchGpio, gTouchIrq, gTouchPoll, gTouchPts, gTouchX, gTouchY,
-                 gTouch.platform.stage, gTouch.platform.spi.info.protocol,
-                 gTouch.platform.spi.info.geni_status, gTouch.platform.spi.info.if_disable,
-                 gTouch.platform.spi.info.fifo_disabled,
+                 gTouchChip, gTouchFwOk ? "ok" : "err",
+                 gTouch.device.firmware_version, gTouch.device.reset_state, gTouch.device.stage,
+                 mojitoHidState(), gTouchGpio, gTouchIrq, gTouchPoll, gTouchPts, gTouchX, gTouchY,
+                 gTouch.platform.stage,
+                 gTouch.device.trim[0], gTouch.device.trim[1], gTouch.device.trim[2],
+                 gTouch.device.trim[3], gTouch.device.trim[4], gTouch.device.trim[5],
                  gTouch.platform.pin[0], gTouch.platform.pin[1],
                  gTouch.platform.pin[2], gTouch.platform.pin[3],
                  gTouch.platform.irq_pin);
@@ -145,6 +146,7 @@ static uint32_t touchRead(void *context, enum EldenTouchSpace space, uint32_t re
         case EldenTouchQup: base = c->qup.va; break;
         default: return 0;
     }
+    if (!base) return 0;
     return *reinterpret_cast<volatile uint32_t *>(base + reg);
 }
 
@@ -159,6 +161,7 @@ static void touchWrite(void *context, enum EldenTouchSpace space, uint32_t reg, 
         case EldenTouchQup: base = c->qup.va; break;
         default: return;
     }
+    if (!base) return;
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -194,8 +197,12 @@ static void publishFrame(const elden_nvt_frame &frame) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
     for (unsigned i = 0; i < count; ++i) {
-        native_touch_xs[i] = frame.contacts[i].x;
-        native_touch_ys[i] = frame.contacts[i].y;
+        /* PointReport normalizes x,y to 0..32767, while NativeHidInput scales
+         * xs from 0..30479 and ys from 0..20319 back into 0..32767. Map into
+         * NativeHidInput's exact input domain so the full screen (including
+         * the bottom home-indicator edge) reaches 0..32767 without clamping. */
+        native_touch_xs[i] = static_cast<int>(((uint32_t)frame.contacts[i].x * 30479u + 16383u) / 32767u);
+        native_touch_ys[i] = static_cast<int>(((uint32_t)frame.contacts[i].y * 20319u + 16383u) / 32767u);
         native_touch_ids[i] = frame.contacts[i].id;
     }
     __asm__ volatile("dmb ish" ::: "memory");
@@ -212,13 +219,10 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     mojitoReport("MOJITO_TOUCH enter\n");
 
     gTouchStage = 1;
-    if (!mapPhysical(ELDEN_TOUCH_GCC_BASE, 0x60000, c.gcc) ||
-        !mapPhysical(ELDEN_TOUCH_TLMM_BASE + ELDEN_TOUCH_GPIO_MISO * ELDEN_TOUCH_GPIO_STRIDE,
+    if (!mapPhysical(ELDEN_TOUCH_TLMM_BASE + ELDEN_TOUCH_GPIO_MISO * ELDEN_TOUCH_GPIO_STRIDE,
                      4u * ELDEN_TOUCH_GPIO_STRIDE, c.pins) ||
         !mapPhysical(ELDEN_TOUCH_TLMM_BASE + ELDEN_TOUCH_GPIO_IRQ * ELDEN_TOUCH_GPIO_STRIDE,
-                     ELDEN_TOUCH_GPIO_STRIDE, c.irq) ||
-        !mapPhysical(ELDEN_TOUCH_SE_BASE, ELDEN_TOUCH_SE_SIZE, c.se) ||
-        !mapPhysical(ELDEN_TOUCH_QUP_BASE, ELDEN_TOUCH_QUP_SIZE, c.qup)) {
+                     ELDEN_TOUCH_GPIO_STRIDE, c.irq)) {
         mojitoReport("MOJITO_TOUCH map-failed\n");
         mojitoTouchStay(1, -1);
         return;
@@ -246,6 +250,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
     mojitoReport("MOJITO_TOUCH spi-ok\n");
     gTouchSpiOk = true;
     gTouchError = 0;
+    gTouchGpio = static_cast<int>(touchRead(&c, EldenTouchIrq, 4u) & 1u);
 
     gTouchStage = 3;
     mojitoReport("MOJITO_TOUCH fw-preflight\n");
@@ -301,6 +306,7 @@ static void mojitoTouchWorker(void *argument, wait_result_t) {
 
     for (;;) {
         gTouchPoll = gTouchPoll + 1u;
+        gTouchGpio = static_cast<int>(touchRead(&c, EldenTouchIrq, 4u) & 1u);
 
         uint8_t packet[ELDEN_NVT_POINT_BYTES];
         error = elden_nvt_points(&c.device, packet);
